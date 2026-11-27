@@ -62,6 +62,10 @@ pub struct Policy {
     pub sync_interval: Duration,
     /// How long one call may spend downloading before it returns and lets the slideshow breathe
     pub budget: Duration,
+    /// How long one slice of filling may take while the frame is idle. Shorter than `budget`
+    /// because the display can want its photo at any moment, and this is what stands between
+    /// asking for one and getting it.
+    pub idle_slice: Duration,
     /// Successful listings a photo must be missing from before its copy is removed
     pub missing_listings_before_forgetting: u32,
     /// Days that must also have passed, measured on a clock that is known to be right
@@ -81,6 +85,7 @@ impl Default for Policy {
         Self {
             sync_interval: Duration::from_secs(6 * 60 * 60),
             budget: Duration::from_secs(30),
+            idle_slice: Duration::from_secs(5),
             missing_listings_before_forgetting: 2,
             missing_days_before_forgetting: 3,
             bulk_disappearance: 0.25,
@@ -216,7 +221,12 @@ impl<A: ApiClient> Mirror<A> {
 
         sweep_temporary_files(&photos);
         let index = read_index(&index_file).unwrap_or_else(|error| {
-            log::warn!("Rebuilding the mirror index: {error:#}");
+            if index_file.exists() {
+                log::warn!("Rebuilding the mirror index: {error:#}");
+            } else {
+                /* A first run, not a fault. The index is rebuilt from the photos either way. */
+                log::debug!("No mirror index yet at {}", index_file.display());
+            }
             Index::default()
         });
         let index = adopt_unknown_files(index, &photos);
@@ -301,8 +311,27 @@ impl<A: ApiClient> Mirror<A> {
                 Err(error) => log::warn!("Could not list the album: {error:#}"),
             }
         }
-        self.fill();
+        let _ = self.fill(self.policy.budget);
         self.report();
+    }
+
+    /// Keeps filling while the frame has nothing else to do.
+    ///
+    /// The fetcher spends most of its life waiting for the display to take a photo -- all night on
+    /// a frame with a motion sensor -- and before this that wait was time the mirror could not use.
+    /// A frame nobody was watching simply stopped mirroring, which is exactly backwards: those are
+    /// the hours when there is nothing to interrupt.
+    fn work_while_idle(&self) -> bool {
+        let mut did_something = false;
+        if self.listing_is_due()
+            && let Ok(listing) = self.inner.get_photo_metadata(SortBy::TakenTime)
+        {
+            self.accept_listing(listing);
+            did_something = true;
+        }
+        let filled = self.fill(self.policy.idle_slice);
+        self.report();
+        did_something || filled
     }
 
     fn report(&self) {
@@ -413,8 +442,8 @@ impl<A: ApiClient> Mirror<A> {
     }
 
     /// Downloads what is missing or stale, for as long as the budget allows.
-    fn fill(&self) {
-        let deadline = Instant::now() + self.policy.budget;
+    fn fill(&self, budget: Duration) -> bool {
+        let deadline = Instant::now() + budget;
         let mut wrote_anything = false;
         loop {
             if Instant::now() >= deadline {
@@ -449,6 +478,7 @@ impl<A: ApiClient> Mirror<A> {
             sync_directory(&self.photos);
             self.save_index();
         }
+        wrote_anything
     }
 
     /// The next photo worth fetching, in listing order, or [None] when the mirror is up to date.
@@ -648,6 +678,10 @@ impl<A: ApiClient> ApiClient for Mirror<A> {
                 Err(PhotoNotFound(anyhow!("{} is not mirrored yet", photo.key)).into())
             }
         }
+    }
+
+    fn work_while_idle(&self) -> bool {
+        Mirror::work_while_idle(self)
     }
 
     fn photo_facts(&self, photo: &Self::Photo) -> PhotoFacts {
@@ -1253,6 +1287,78 @@ mod tests {
             mirror.inner.listings(),
             1,
             "a minute later is not a new pass; the server is asked every six hours"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// The frame spends most of its life with the display in standby and the fetcher holding a
+    /// photo nobody has taken. A mirror that only filled while somebody was watching stopped at 18
+    /// photos of 209 on the real device, which is the opposite of what those idle hours are for.
+    #[test]
+    fn the_mirror_keeps_filling_while_the_frame_is_idle() {
+        let directory = temporary_directory("idle-fill");
+        let mirror = open(
+            FakeApiClient::with_album(&["a.jpg", "b.jpg", "c.jpg", "d.jpg"]),
+            &directory,
+        );
+        /* One slice of filling only, the way the first fetch would do it */
+        mirror.fill(Duration::from_secs(0));
+        let after_one_slice = mirror.lock().index.held().count();
+
+        while mirror.work_while_idle() {}
+
+        assert!(
+            after_one_slice < 4,
+            "the test needs the first slice to leave work behind, held {after_one_slice}"
+        );
+        assert_eq!(
+            mirror.lock().index.held().count(),
+            4,
+            "idle time has to finish the album"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// The caller loops on this, so a mirror with nothing left to do has to say so rather than
+    /// return instantly for ever -- that would be a spin, and on this hardware a spin is a whole
+    /// core for the whole night.
+    #[test]
+    fn idle_work_reports_when_there_is_nothing_left_to_do() {
+        let directory = temporary_directory("idle-nothing");
+        let mirror = open(FakeApiClient::with_album(&["a.jpg"]), &directory);
+        mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+
+        while mirror.work_while_idle() {}
+        let downloads = mirror.inner.downloads();
+        let more = mirror.work_while_idle();
+
+        assert!(
+            !more,
+            "a complete mirror has nothing to do and must admit it"
+        );
+        assert_eq!(
+            mirror.inner.downloads(),
+            downloads,
+            "and it must not have fetched anything to find that out"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// Idle work is what runs when the display is asleep, so a listing that falls due during the
+    /// night has to be picked up without waiting for somebody to walk past.
+    #[test]
+    fn idle_work_picks_up_photos_added_while_nobody_was_watching() {
+        let directory = temporary_directory("idle-listing");
+        let mirror = open(FakeApiClient::with_album(&["a.jpg"]), &directory);
+        while mirror.work_while_idle() {}
+
+        mirror.inner.set_album(&["a.jpg", "new.jpg"]);
+        MockClock::advance(Duration::from_secs(7 * 60 * 60));
+        while mirror.work_while_idle() {}
+
+        assert!(
+            mirror.lock().index.holds("new.jpg"),
+            "a photo added overnight should be there in the morning"
         );
         let _ = fs::remove_dir_all(&directory);
     }

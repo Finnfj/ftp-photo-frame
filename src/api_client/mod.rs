@@ -37,6 +37,20 @@ pub trait ApiClient {
     /// already holds is still current. Backends differ in what they can offer, so this is the
     /// narrowest thing they all have.
     fn photo_facts(&self, photo: &Self::Photo) -> PhotoFacts;
+
+    /// Work worth doing while nothing is being asked of the backend.
+    ///
+    /// Called by the fetcher while it waits for the display to take a photo, which on a frame with
+    /// a motion sensor is most of the night. [crate::mirror] uses it to keep filling; every other
+    /// backend has nothing to do and does nothing.
+    ///
+    /// Must return promptly, because the display may want its photo at any moment.
+    ///
+    /// Returns whether it actually did anything. The caller is in a loop, so a backend that
+    /// returns `false` instantly every time would be a spin; saying so lets the caller wait.
+    fn work_while_idle(&self) -> bool {
+        false
+    }
 }
 
 /// A photo's identity, and the cheapest available signal that its contents changed.

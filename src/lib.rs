@@ -328,6 +328,11 @@ fn start_web_app<T>(
     Ok(None)
 }
 
+/// How long the fetcher waits before looking again, when it is holding a photo the display has
+/// not taken and the backend has nothing it wants to do. Short enough to be invisible when the
+/// display wakes, long enough to cost nothing.
+const IDLE_POLL: Duration = Duration::from_millis(250);
+
 #[allow(clippy::too_many_arguments)]
 fn slideshow_loop<A, R>(
     cli: &Cli,
@@ -507,12 +512,28 @@ where
                         )
                     })
                 });
-                /* Blocks until photo is received by the main thread. Reported because it is a
-                 * perfectly healthy place to sit for a whole interval, and a status that did not
-                 * say so would look like a stall every time somebody looked. */
+                /* Waits for the main thread to take the photo. A perfectly healthy place to
+                 * sit for a whole interval -- and for the whole night once the display goes to
+                 * standby -- so it is reported, and the waiting is handed to the backend rather
+                 * than merely slept through. The mirror fills during it; every other backend
+                 * does nothing and this is an ordinary blocking send. */
                 diagnostics.doing(FETCHER, "waiting for the display to take the photo");
-                let send_result = photo_sender.send(photo_result);
-                if send_result.is_err() {
+                let mut waiting = photo_result;
+                let disconnected = loop {
+                    match photo_sender.try_send(waiting) {
+                        Ok(()) => break false,
+                        Err(mpsc::TrySendError::Disconnected(_)) => break true,
+                        Err(mpsc::TrySendError::Full(returned)) => {
+                            waiting = returned;
+                            /* A backend with nothing to do would turn this into a spin, which on
+                             * this hardware is a whole core for the whole night. */
+                            if !slideshow.work_while_idle() {
+                                thread_sleep(IDLE_POLL);
+                            }
+                        }
+                    }
+                };
+                if disconnected {
                     break;
                 }
             }

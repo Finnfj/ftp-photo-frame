@@ -127,6 +127,12 @@ impl<A: ApiClient, R: Random> Slideshow<A, R> {
         self
     }
 
+    /// Hands the backend the time the fetcher spends waiting for the display. See
+    /// [ApiClient::work_while_idle].
+    pub fn work_while_idle(&self) -> bool {
+        self.api_client.work_while_idle()
+    }
+
     pub fn get_next_photo(&mut self) -> Result<BytesPhoto> {
         const LOOP_SLEEP_DURATION: Duration = Duration::from_secs(1);
         /* One second is right for a photo that vanished mid-round, where the next entry of the
