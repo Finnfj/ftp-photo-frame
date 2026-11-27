@@ -28,6 +28,25 @@ pub fn get_stroke_font_outline_width((screen_w, screen_h): (u32, u32)) -> u16 {
     outline_width.try_into().unwrap_or(u16::MAX)
 }
 
+/// The corner a quiet notice goes in: the one opposite the photo info, so the two can be on
+/// screen together without overlapping.
+///
+/// The text itself has already been rotated to face the viewer; which corner it lands in is all
+/// that is being chosen here, so asking for the opposite rotation's corner is the whole trick.
+pub fn get_notice_dst_rect(
+    screen: (u32, u32),
+    text_surface: (u32, u32),
+    rotation: Rotation,
+) -> Result<Rect> {
+    let opposite = match rotation {
+        Rotation::D0 => Rotation::D180,
+        Rotation::D90 => Rotation::D270,
+        Rotation::D180 => Rotation::D0,
+        Rotation::D270 => Rotation::D90,
+    };
+    get_text_box_dst_rect(screen, text_surface, opposite)
+}
+
 /// Calculate destination rectangle for photo info box on the bottom-left part of the screen
 pub fn get_text_box_dst_rect(
     (screen_w, screen_h): (u32, u32),
@@ -99,6 +118,25 @@ fn scale_to_screen(
 
 #[cfg(test)]
 mod tests {
+
+    /// The two boxes must never land on top of each other: the photo's own information is in one
+    /// corner, so anything the frame wants to say about itself goes in the other.
+    #[test]
+    fn a_notice_goes_in_the_corner_opposite_the_photo_info() {
+        let screen = (1920, 1080);
+        let text = (300, 40);
+
+        for rotation in [Rotation::D0, Rotation::D90, Rotation::D180, Rotation::D270] {
+            let info = get_text_box_dst_rect(screen, text, rotation).unwrap();
+            let notice = get_notice_dst_rect(screen, text, rotation).unwrap();
+
+            assert!(
+                info.x() != notice.x() || info.y() != notice.y(),
+                "{rotation:?}: both boxes landed at the same place"
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

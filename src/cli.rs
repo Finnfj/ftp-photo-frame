@@ -159,6 +159,15 @@ pub struct Cli {
         value_parser = clap::value_parser!(u32).range(1..))]
     pub sync_interval_minutes: u32,
 
+    /// How many hours out of date the album may be before the frame says so, or 0 to never say
+    ///
+    /// The frame shows the album from its own copy, so being somewhat out of date is normal and
+    /// perfectly good -- an hour of the server being busy is nobody's business. Past a day it is
+    /// worth knowing, so a small line appears in the corner saying how long ago the album last
+    /// reached the server. It never covers the photo and never shouts
+    #[arg(long = "stale-notice-after", default_value_t = 24)]
+    pub stale_notice_after_hours: u32,
+
     /// Requested size of the photo as fetched from the Synology Photos. Can reduce network and CPU
     /// utilization at the cost of image quality. Note: photos are still scaled to full-screen
     /// size. Ignored when using the Immich or FTP backends.

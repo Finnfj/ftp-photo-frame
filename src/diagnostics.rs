@@ -48,6 +48,52 @@ pub struct MirrorReport {
     pub out_of_space: bool,
 }
 
+impl MirrorReport {
+    /// What to tell whoever is looking at the frame, or [None] when there is nothing worth saying.
+    ///
+    /// Deliberately a quantity rather than an alarm. HTTP went the same way: RFC 9111 retired the
+    /// `Warning` header, whose warn-code 110 was literally "Response is stale", because it was not
+    /// surfaced usefully -- and kept `Age`. For a frame whose album is mirrored, being somewhat
+    /// out of date is the normal and perfectly good state, so saying so loudly every time the
+    /// server is busy would be crying wolf.
+    ///
+    /// `since_start` and `threshold` are both monotonic: this cannot use the wall clock, because
+    /// the device has no real-time clock and is wrong about the date after every power cut.
+    pub fn staleness(&self, since_start: Duration, threshold: Option<Duration>) -> Option<String> {
+        let threshold = threshold?;
+        match self.last_sync_seconds_ago {
+            Some(seconds) => {
+                let age = Duration::from_secs(seconds);
+                (age >= threshold).then(|| format!("Album last synced {} ago", roughly(age)))
+            }
+            /* Nothing has reached the server since the frame started. How old the album is cannot
+             * be known -- the last sync was before a power cut, and the clock that would date it
+             * is not to be trusted. Saying so beats inventing a number. */
+            None => (since_start >= threshold).then(|| {
+                format!(
+                    "Album not synced since the frame started {} ago",
+                    roughly(since_start)
+                )
+            }),
+        }
+    }
+}
+
+/// A length of time in the words a person would use, without the "ago" -- the callers say that,
+/// and one of them said it twice until a test pointed it out.
+///
+/// Hours up to two days, because "26 hours" places it as yesterday morning in a way "a day" does
+/// not. Days after that, because by then the hours are noise.
+fn roughly(duration: Duration) -> String {
+    let hours = duration.as_secs() / 3600;
+    match hours {
+        0 => "less than an hour".to_string(),
+        1 => "an hour".to_string(),
+        hours if hours < 48 => format!("{hours} hours"),
+        hours => format!("{} days", hours / 24),
+    }
+}
+
 #[derive(Debug, Default)]
 struct State {
     activities: BTreeMap<&'static str, Activity>,
@@ -206,6 +252,81 @@ pub struct Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /* What the viewer is told about a stale album */
+
+    fn synced(seconds_ago: Option<u64>) -> MirrorReport {
+        MirrorReport {
+            last_sync_seconds_ago: seconds_ago,
+            ..MirrorReport::default()
+        }
+    }
+
+    const A_DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+    /// Being a little out of date is the normal state for a frame showing its own copy. Saying so
+    /// every time the server is busy would be crying wolf.
+    #[test]
+    fn a_recently_synced_album_says_nothing() {
+        let report = synced(Some(3 * 60 * 60));
+
+        assert_eq!(
+            report.staleness(Duration::from_secs(99999), Some(A_DAY)),
+            None
+        );
+    }
+
+    #[test]
+    fn an_album_out_of_date_for_a_day_says_how_long() {
+        let report = synced(Some(26 * 60 * 60));
+
+        let notice = report
+            .staleness(Duration::from_secs(99999), Some(A_DAY))
+            .expect("past the threshold, it should say something");
+
+        assert_eq!(notice, "Album last synced 26 hours ago");
+    }
+
+    #[test]
+    fn a_long_absence_is_counted_in_days() {
+        let report = synced(Some(5 * 24 * 60 * 60));
+
+        let notice = report
+            .staleness(Duration::from_secs(99999), Some(A_DAY))
+            .unwrap();
+
+        assert_eq!(notice, "Album last synced 5 days ago");
+    }
+
+    /// Nothing has reached the server since the frame started, so how old the album is cannot be
+    /// known: the last sync was before a power cut, and this device's clock is wrong after one.
+    #[test]
+    fn an_album_never_synced_this_run_says_so_rather_than_inventing_a_number() {
+        let report = synced(None);
+
+        let notice = report
+            .staleness(Duration::from_secs(30 * 60 * 60), Some(A_DAY))
+            .unwrap();
+
+        assert_eq!(
+            notice,
+            "Album not synced since the frame started 30 hours ago"
+        );
+    }
+
+    #[test]
+    fn a_frame_that_only_just_started_says_nothing_yet() {
+        let report = synced(None);
+
+        assert_eq!(report.staleness(Duration::from_secs(60), Some(A_DAY)), None);
+    }
+
+    #[test]
+    fn the_notice_can_be_switched_off() {
+        let report = synced(Some(400 * 24 * 60 * 60));
+
+        assert_eq!(report.staleness(Duration::from_secs(99999), None), None);
+    }
 
     #[test]
     fn a_thread_reports_what_it_is_doing() {

@@ -477,6 +477,7 @@ where
                 sdl.update_texture(next_photo.image.as_bytes(), TextureIndex::Next)?;
                 cli.transition.play(sdl)?;
                 overlay_info_box(sdl, &next_photo, cli)?;
+                overlay_staleness(sdl, cli, &diagnostics)?;
 
                 last_change = Instant::now();
 
@@ -609,6 +610,26 @@ fn overlay_info_box(sdl: &mut impl Sdl, photo: &DynamicImagePhoto, cli: &Cli) ->
         sdl.render_info_box(&photo.info, cli.rotation, &cli.text_color)?;
         sdl.present_canvas();
     }
+    Ok(())
+}
+
+/// Puts a line in the corner when the album has not reached the server for a while.
+///
+/// Drawn after the photo info and in the opposite corner, so the two never collide, and skipped
+/// entirely when there is nothing to say -- which is the normal state.
+fn overlay_staleness(sdl: &mut impl Sdl, cli: &Cli, diagnostics: &Diagnostics) -> Result<()> {
+    let threshold = (cli.stale_notice_after_hours > 0)
+        .then(|| Duration::from_secs(u64::from(cli.stale_notice_after_hours) * 60 * 60));
+    let snapshot = diagnostics.snapshot();
+    let Some(notice) = snapshot
+        .mirror
+        .as_ref()
+        .and_then(|mirror| mirror.staleness(snapshot.uptime, threshold))
+    else {
+        return Ok(());
+    };
+    sdl.render_notice(&notice, cli.rotation, &cli.text_color)?;
+    sdl.present_canvas();
     Ok(())
 }
 

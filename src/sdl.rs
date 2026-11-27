@@ -32,6 +32,12 @@ pub trait Sdl {
 
     /// Renders text on the canvas. Used for shooting info box.
     fn render_info_box(&mut self, text: &str, rotation: Rotation, color: &str) -> Result<()>;
+
+    /// Draws a short notice in the corner opposite the photo info.
+    ///
+    /// For saying something about the frame rather than about the photo -- how long ago the album
+    /// last reached the server, say -- without taking the screen away from the picture.
+    fn render_notice(&mut self, text: &str, rotation: Rotation, color: &str) -> Result<()>;
 }
 
 /// Index of a texture to operate on (used mainly by transition effects)
@@ -119,6 +125,27 @@ impl Sdl for SdlWrapper<'_> {
 
     // TODO: there's too much logic here for the thin SDL wrapper. Refactor this.
     fn render_info_box(&mut self, text: &str, rotation: Rotation, color: &str) -> Result<()> {
+        self.render_text_box(text, rotation, color, info_box::get_text_box_dst_rect)
+    }
+
+    fn render_notice(&mut self, text: &str, rotation: Rotation, color: &str) -> Result<()> {
+        self.render_text_box(text, rotation, color, info_box::get_notice_dst_rect)
+    }
+}
+
+/// Picks the rectangle a text box lands in, given the screen, the text's size and the rotation.
+/// The two text boxes differ in this and nothing else.
+type CornerFor = fn((u32, u32), (u32, u32), Rotation) -> Result<Rect>;
+
+impl SdlWrapper<'_> {
+    /// Draws `text` into the corner `where_to` picks. The two callers differ in nothing else.
+    fn render_text_box(
+        &mut self,
+        text: &str,
+        rotation: Rotation,
+        color: &str,
+        where_to: CornerFor,
+    ) -> Result<()> {
         if text.is_empty() {
             return Ok(());
         }
@@ -149,10 +176,9 @@ impl Sdl for SdlWrapper<'_> {
         let info_box_texture = self
             .texture_creator
             .create_texture_from_surface(&rotated_surface)?;
-        let bottom_left =
-            info_box::get_text_box_dst_rect(self.size, rotated_surface.size(), rotation)?;
+        let corner = where_to(self.size, rotated_surface.size(), rotation)?;
         self.canvas
-            .copy(&info_box_texture, None, bottom_left)
+            .copy(&info_box_texture, None, corner)
             .map_err_to_anyhow()
     }
 }
