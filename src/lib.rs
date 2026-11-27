@@ -152,6 +152,9 @@ where
     H: HttpClient + Sync,
     R: Random + Send,
 {
+    /* Asked once, here, because the mirror scales photos for this screen and has to know how
+     * big it is before any of them arrive. */
+    let screen_size = sdl.size();
     let backend = if matches!(cli.backend, Backend::Auto) {
         api_client::detect_backend(&cli.share_link)?
     } else {
@@ -173,6 +176,7 @@ where
                 SynoApiClient::build(http_client, cookie_store, &cli.share_link)?
                     .with_password(&cli.password),
                 &diagnostics,
+                screen_size,
             )?,
             sdl,
             random,
@@ -189,6 +193,7 @@ where
                 cli,
                 ImmichApiClient::build(http_client, &cli.share_link)?.with_password(&cli.password),
                 &diagnostics,
+                screen_size,
             )?,
             sdl,
             random,
@@ -210,7 +215,7 @@ where
              * which the mirror cannot do. Only the slideshow is moved onto the mirror. */
             slideshow_loop(
                 cli,
-                mirrored(cli, api_client, &diagnostics)?,
+                mirrored(cli, api_client, &diagnostics, screen_size)?,
                 sdl,
                 random,
                 update_check_receiver,
@@ -295,6 +300,7 @@ fn mirrored<A: api_client::ApiClient>(
     cli: &Cli,
     api_client: A,
     diagnostics: &Arc<Diagnostics>,
+    screen_size: (u32, u32),
 ) -> Result<mirror::Mirror<A>> {
     let directory = cli
         .mirror_directory
@@ -310,7 +316,8 @@ fn mirrored<A: api_client::ApiClient>(
         ..mirror::Policy::default()
     };
     Ok(mirror::Mirror::open(api_client, &directory, policy)?
-        .with_diagnostics(Some(Arc::clone(diagnostics))))
+        .with_diagnostics(Some(Arc::clone(diagnostics)))
+        .with_renderer(Some(mirror::Renderer::for_screen(screen_size))))
 }
 
 #[cfg(not(feature = "web"))]

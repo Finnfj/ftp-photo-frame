@@ -39,6 +39,7 @@ pub struct Event {
 #[derive(Clone, Debug, Default)]
 pub struct MirrorReport {
     pub held: usize,
+    pub rendered: usize,
     pub listed: Option<usize>,
     pub bytes: u64,
     pub quarantined: usize,

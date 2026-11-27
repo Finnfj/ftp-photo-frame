@@ -55,6 +55,58 @@ const NOT_BEFORE: &str = "2026-01-01T00:00:00Z";
 const TIMESYNC_MARKER: &str = "/run/systemd/timesync/synchronized";
 const TIMESYNC_DIRECTORY: &str = "/run/systemd/timesync";
 
+/// Turns a mirrored original into something the display can decode quickly.
+///
+/// Decoding is the expensive half of showing a photo on this hardware: a median photo downloads in
+/// about 0.9 s and then takes 1.3-2.3 s to decode and scale, with a tail past 100 s that is longer
+/// than the interval between photos. Scaling it once, while nobody is waiting, moves that cost out
+/// of the display's way for good.
+///
+/// Deliberately *not* the finished frame. Rotation and the blurred background stay with the
+/// display, because baking in a rotation would mean rotating twice when the display applies its
+/// own, and because they are cheap once the image is small. What is stored is simply the photo at
+/// a size worth decoding.
+#[derive(Clone, Copy, Debug)]
+pub struct Renderer {
+    /// Longest edge of the stored image. Taken from the longest edge of the screen, so that the
+    /// result is big enough whichever way the frame is rotated.
+    pub longest_edge: u32,
+    pub quality: u8,
+}
+
+impl Renderer {
+    pub fn for_screen((width, height): (u32, u32)) -> Self {
+        Self {
+            longest_edge: width.max(height),
+            quality: 90,
+        }
+    }
+
+    /// Identifies what this renderer produces. Stored beside each render so that a frame moved to
+    /// a different screen re-renders rather than serving images cut for the old one.
+    fn signature(&self) -> String {
+        format!("v1-{}-q{}", self.longest_edge, self.quality)
+    }
+
+    fn render(&self, original: &[u8]) -> Result<Vec<u8>> {
+        let image = crate::img::load_from_memory(original)?;
+        let (width, height) = (image.width(), image.height());
+        let longest = width.max(height);
+        let image = if longest > self.longest_edge {
+            let scale = f64::from(self.longest_edge) / f64::from(longest);
+            let target = |edge: u32| ((f64::from(edge) * scale).round() as u32).max(1);
+            crate::img::Framed::resize(&image, target(width), target(height))
+        } else {
+            image
+        };
+        let mut rendered = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut rendered, self.quality)
+            /* JPEG has no alpha channel, and a screenshot in the album would otherwise fail here */
+            .encode_image(&image.to_rgb8())?;
+        Ok(rendered)
+    }
+}
+
 /// How the mirror decides when to fetch, when to forget and when to stop.
 #[derive(Clone, Debug)]
 pub struct Policy {
@@ -117,6 +169,10 @@ struct Entry {
     failures: u32,
     /// When it was quarantined, if it is
     quarantined_at: Option<DateTime<Utc>>,
+    /// The signature of the display-ready rendering kept for this photo, when there is one.
+    /// A different signature means the screen changed and the rendering is cut for the wrong one.
+    #[serde(default)]
+    render: Option<String>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -167,6 +223,7 @@ impl Metadata for MirroredMetadata {
 #[derive(Clone, Debug, Default)]
 pub struct MirrorStatus {
     pub mirrored: usize,
+    pub rendered: usize,
     pub listed: Option<usize>,
     pub bytes: u64,
     pub quarantined: usize,
@@ -194,6 +251,10 @@ struct State<P> {
 pub struct Mirror<A: ApiClient> {
     inner: A,
     photos: PathBuf,
+    /// Display-ready copies, derived from `photos` and rebuilt from them whenever they are
+    /// missing, stale or unreadable. Never worth a download.
+    renders: PathBuf,
+    renderer: Option<Renderer>,
     index_file: PathBuf,
     policy: Policy,
     /// The most the mirror may occupy, fixed when it was opened. A blast radius rather than a
@@ -217,6 +278,10 @@ impl<A: ApiClient> Mirror<A> {
         let photos = directory.join("photos");
         fs::create_dir_all(&photos)
             .with_context(|| format!("Could not make {}", photos.display()))?;
+        let renders = directory.join("renders");
+        fs::create_dir_all(&renders)
+            .with_context(|| format!("Could not make {}", renders.display()))?;
+        sweep_temporary_files(&renders);
         let index_file = directory.join("index.json");
 
         sweep_temporary_files(&photos);
@@ -240,6 +305,8 @@ impl<A: ApiClient> Mirror<A> {
         Ok(Self {
             inner,
             photos,
+            renders,
+            renderer: None,
             index_file,
             policy,
             cap,
@@ -255,6 +322,12 @@ impl<A: ApiClient> Mirror<A> {
                 out_of_space: false,
             }),
         })
+    }
+
+    /// Keeps a display-ready copy of each photo, scaled for this screen.
+    pub fn with_renderer(mut self, renderer: Option<Renderer>) -> Self {
+        self.renderer = renderer;
+        self
     }
 
     /// Reports what the mirror holds to the status page after every pass.
@@ -274,6 +347,11 @@ impl<A: ApiClient> Mirror<A> {
         let state = self.lock();
         MirrorStatus {
             mirrored: state.index.held().count(),
+            rendered: state
+                .index
+                .held()
+                .filter(|(_, entry)| entry.render.is_some())
+                .count(),
             listed: (!state.order.is_empty()).then(|| state.order.len()),
             bytes: state.index.entries.values().map(|entry| entry.bytes).sum(),
             quarantined: state
@@ -341,6 +419,7 @@ impl<A: ApiClient> Mirror<A> {
         let status = self.status();
         diagnostics.mirror(MirrorReport {
             held: status.mirrored,
+            rendered: status.rendered,
             listed: status.listed,
             bytes: status.bytes,
             quarantined: status.quarantined,
@@ -436,6 +515,9 @@ impl<A: ApiClient> Mirror<A> {
             if let Some(file) = self.file_for(&key) {
                 let _ = fs::remove_file(file);
             }
+            if let Some(file) = self.render_file_for(&key) {
+                let _ = fs::remove_file(file);
+            }
             state.index.entries.remove(&key);
             log::info!("{key} has left the album, so its copy has been removed");
         }
@@ -476,9 +558,84 @@ impl<A: ApiClient> Mirror<A> {
              * a re-download; losing the bytes behind a name would serve a broken photo for ever,
              * and that is synced separately, per photo, in store(). */
             sync_directory(&self.photos);
+        }
+        /* Rendering is the other half of the work, and the half that matters most to the display.
+         * It costs no network at all, so it carries on when the server is away. */
+        let rendered_anything = self.render_outstanding(deadline);
+        if rendered_anything {
+            sync_directory(&self.renders);
+        }
+        if wrote_anything || rendered_anything {
             self.save_index();
         }
-        wrote_anything
+        wrote_anything || rendered_anything
+    }
+
+    /// Scales mirrored photos for the screen until the budget runs out.
+    ///
+    /// Only ever reads what is already on disk: a rendering that is missing, stale or unreadable
+    /// is rebuilt from the original, never re-downloaded.
+    fn render_outstanding(&self, deadline: Instant) -> bool {
+        let Some(renderer) = self.renderer else {
+            return false;
+        };
+        let signature = renderer.signature();
+        let mut rendered_anything = false;
+        loop {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let Some(key) = self.next_to_render(&signature) else {
+                break;
+            };
+            match self.render_one(&key, renderer, &signature) {
+                Ok(()) => rendered_anything = true,
+                Err(error) => {
+                    log::warn!("Could not scale {key} for the screen: {error:#}");
+                    /* Remembered as done for this rendering, so that a photo the decoder cannot
+                     * read is not re-attempted every single pass. It is still shown: the original
+                     * is served instead. */
+                    let mut state = self.lock();
+                    if let Some(entry) = state.index.entries.get_mut(&key) {
+                        entry.render = Some(signature.clone());
+                    }
+                }
+            }
+        }
+        rendered_anything
+    }
+
+    fn next_to_render(&self, signature: &str) -> Option<String> {
+        let state = self.lock();
+        state
+            .index
+            .held()
+            .find(|(_, entry)| entry.render.as_deref() != Some(signature))
+            .map(|(key, _)| key.clone())
+    }
+
+    fn render_one(&self, key: &str, renderer: Renderer, signature: &str) -> Result<()> {
+        let original = self
+            .file_for(key)
+            .ok_or_else(|| anyhow!("its name is too long to keep on disk"))?;
+        let rendered_file = self
+            .render_file_for(key)
+            .ok_or_else(|| anyhow!("its name is too long to keep on disk"))?;
+        let bytes = fs::read(&original)
+            .with_context(|| format!("Could not read {}", original.display()))?;
+        let rendered = renderer.render(&bytes)?;
+        store(&rendered_file, &rendered)?;
+        let mut state = self.lock();
+        if let Some(entry) = state.index.entries.get_mut(key) {
+            entry.render = Some(signature.to_string());
+        }
+        log::debug!("Scaled {key} for the screen ({} bytes)", rendered.len());
+        Ok(())
+    }
+
+    fn render_file_for(&self, key: &str) -> Option<PathBuf> {
+        let name = percent_encoding::utf8_percent_encode(key, ESCAPED_IN_FILE_NAMES).to_string();
+        (name.len() <= LONGEST_FILE_NAME).then(|| self.renders.join(name))
     }
 
     /// The next photo worth fetching, in listing order, or [None] when the mirror is up to date.
@@ -550,6 +707,8 @@ impl<A: ApiClient> Mirror<A> {
                 first_missing: None,
                 failures: 0,
                 quarantined_at: None,
+                /* These are new bytes, so anything rendered from the old ones is wrong */
+                render: None,
             },
         );
         log::debug!("Mirrored {} ({} bytes)", fact.key, bytes.len());
@@ -666,7 +825,17 @@ impl<A: ApiClient> ApiClient for Mirror<A> {
     }
 
     /// Always from disk. There is deliberately no route to the network here.
+    ///
+    /// The rendering is preferred when there is one, because it is the whole point: the display
+    /// decodes a few megapixels instead of twelve. The original is the fallback, so a photo is
+    /// still shown while its rendering is outstanding or if it could not be made at all.
     fn get_photo_bytes(&self, photo: &Self::Photo, _: SourceSize) -> Result<Bytes> {
+        if let Some(rendered) = self.render_file_for(&photo.key)
+            && let Ok(bytes) = fs::read(&rendered)
+            && !bytes.is_empty()
+        {
+            return Ok(Bytes::from(bytes));
+        }
         let file = self
             .file_for(&photo.key)
             .ok_or_else(|| anyhow!("{} cannot be kept on disk", photo.key))?;
@@ -1360,6 +1529,203 @@ mod tests {
             mirror.lock().index.holds("new.jpg"),
             "a photo added overnight should be there in the morning"
         );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /* Scaled for the screen */
+
+    fn open_with_screen(
+        inner: FakeApiClient,
+        directory: &Path,
+        screen: (u32, u32),
+    ) -> Mirror<FakeApiClient> {
+        Mirror::open(inner, directory, Policy::default())
+            .expect("a mirror has to open in a fresh directory")
+            .with_clock(a_known_monday)
+            .with_renderer(Some(Renderer::for_screen(screen)))
+    }
+
+    fn edges(bytes: &[u8]) -> (u32, u32) {
+        let image = crate::img::load_from_memory(bytes).expect("it has to be an image");
+        (image.width(), image.height())
+    }
+
+    /// The reason the render tier exists: the display decodes a few megapixels instead of twelve.
+    #[test]
+    fn a_photo_is_served_scaled_for_the_screen() {
+        let directory = temporary_directory("rendered");
+        let mirror = open_with_screen(FakeApiClient::with_album(&["a.jpg"]), &directory, (64, 48));
+        let photos = mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+        while mirror.work_while_idle() {}
+
+        let served = mirror.get_photo_bytes(&photos[0], SourceSize::L).unwrap();
+
+        let (width, height) = edges(&served);
+        assert!(
+            width.max(height) <= 64,
+            "it should have been scaled to the screen's longest edge, got {width}x{height}"
+        );
+        assert_ne!(
+            served.len(),
+            PHOTO.len(),
+            "and it must not simply be the original"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// Until the rendering exists the photo still has to be shown; a tile that is merely not yet
+    /// scaled is not a tile that is missing.
+    #[test]
+    fn the_original_is_served_until_the_rendering_is_made() {
+        let directory = temporary_directory("not-rendered-yet");
+        let mirror = open_with_screen(FakeApiClient::with_album(&["a.jpg"]), &directory, (64, 48));
+        /* Enough budget to download, none to render */
+        let photos = {
+            mirror.accept_listing(mirror.inner.get_photo_metadata(SortBy::TakenTime).unwrap());
+            mirror.fill(Duration::from_secs(30));
+            mirror.get_photo_metadata(SortBy::TakenTime).unwrap()
+        };
+        for file in fs::read_dir(directory.join("renders")).unwrap().flatten() {
+            fs::remove_file(file.path()).unwrap();
+        }
+
+        let served = mirror.get_photo_bytes(&photos[0], SourceSize::L).unwrap();
+
+        assert_eq!(
+            served.len(),
+            PHOTO.len(),
+            "with no rendering on disk the original is what there is"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// ADR 0002 says to revisit the render tier if the screen changes. This is that, handled
+    /// rather than revisited: the signature moves, so the renderings are remade from the photos
+    /// already here, with no download.
+    #[test]
+    fn a_different_screen_makes_the_renderings_again_without_downloading() {
+        let directory = temporary_directory("screen-changed");
+        {
+            let mirror =
+                open_with_screen(FakeApiClient::with_album(&["a.jpg"]), &directory, (64, 48));
+            mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+            while mirror.work_while_idle() {}
+        }
+
+        let bigger = open_with_screen(
+            FakeApiClient::with_album(&["a.jpg"]),
+            &directory,
+            (200, 150),
+        );
+        let photos = bigger.get_photo_metadata(SortBy::TakenTime).unwrap();
+        while bigger.work_while_idle() {}
+
+        let (width, height) = edges(&bigger.get_photo_bytes(&photos[0], SourceSize::L).unwrap());
+        assert!(
+            width.max(height) > 64,
+            "the rendering should have been remade for the new screen, got {width}x{height}"
+        );
+        assert_eq!(
+            bigger.inner.downloads(),
+            0,
+            "a rendering is derived from the photo on disk and is never worth a download"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// New bytes mean whatever was scaled from the old ones is wrong.
+    #[test]
+    fn a_changed_photo_is_scaled_again() {
+        let directory = temporary_directory("rerender");
+        let mirror = open_with_screen(FakeApiClient::with_album(&["a.jpg"]), &directory, (64, 48));
+        mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+        while mirror.work_while_idle() {}
+
+        assert!(
+            mirror.lock().index.entries["a.jpg"].render.is_some(),
+            "the first pass should have scaled it"
+        );
+
+        /* Storing fresh bytes directly, because a whole pass would re-render them again straight
+         * away and hide the thing being checked: that the old rendering does not survive the new
+         * photo even for a moment. */
+        let replacement = FakePhoto::new("a.jpg").with_fingerprint("v2");
+        mirror.inner.set_photos(vec![replacement.clone()]);
+        let facts = mirror.inner.photo_facts(&replacement);
+        mirror.fetch_and_store(&replacement, &facts).unwrap();
+
+        assert_eq!(
+            mirror.lock().index.entries["a.jpg"].render,
+            None,
+            "the rendering has to be invalidated the moment the photo behind it changes"
+        );
+        while mirror.work_while_idle() {}
+        assert!(
+            mirror.lock().index.entries["a.jpg"].render.is_some(),
+            "and then made again from the new bytes"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_forgotten_photo_takes_its_rendering_with_it() {
+        let directory = temporary_directory("forget-render");
+        let mirror = open_with_screen(
+            FakeApiClient::with_album(&["a.jpg", "b.jpg", "c.jpg", "d.jpg"]),
+            &directory,
+            (64, 48),
+        );
+        mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+        while mirror.work_while_idle() {}
+
+        mirror.inner.set_album(&["a.jpg", "b.jpg", "c.jpg"]);
+        MockClock::advance(Duration::from_secs(7 * 60 * 60));
+        mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+        let mirror = mirror.with_clock(a_week_later);
+        MockClock::advance(Duration::from_secs(7 * 60 * 60));
+        mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+
+        let left: Vec<_> = fs::read_dir(directory.join("renders"))
+            .unwrap()
+            .flatten()
+            .map(|file| file.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !left.contains(&"d.jpg".to_string()),
+            "a rendering of a photo that is gone is rubbish, left {left:?}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// A photo the decoder cannot read must not be re-attempted every pass for ever, and must
+    /// still be shown.
+    #[test]
+    fn a_photo_that_cannot_be_scaled_is_still_served() {
+        let directory = temporary_directory("unrenderable");
+        let mirror = open_with_screen(FakeApiClient::with_album(&["a.jpg"]), &directory, (64, 48));
+        mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+        /* Something on disk that is not an image, as a corrupt original would be */
+        let file = mirror.file_for("a.jpg").unwrap();
+        fs::write(&file, b"not an image at all").unwrap();
+        mirror.lock().index.entries.get_mut("a.jpg").unwrap().render = None;
+
+        while mirror.work_while_idle() {}
+        let before = mirror.lock().index.entries["a.jpg"].render.clone();
+        while mirror.work_while_idle() {}
+
+        assert!(
+            before.is_some(),
+            "it has to be marked as attempted rather than tried again for ever"
+        );
+        let served = mirror
+            .get_photo_bytes(
+                &MirroredPhoto {
+                    key: "a.jpg".into(),
+                },
+                SourceSize::L,
+            )
+            .expect("the photo is still on disk, so it is still served");
+        assert!(!served.is_empty());
         let _ = fs::remove_dir_all(&directory);
     }
 

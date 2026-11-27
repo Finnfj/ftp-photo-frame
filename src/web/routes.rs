@@ -327,6 +327,7 @@ fn status_json(snapshot: &Snapshot) -> serde_json::Value {
         "waiting_for_a_photo": snapshot.waiting_for_a_photo,
         "mirror": snapshot.mirror.as_ref().map(|mirror| json!({
             "photos_held": mirror.held,
+            "photos_rendered": mirror.rendered,
             "photos_listed": mirror.listed,
             "bytes": mirror.bytes,
             "quarantined": mirror.quarantined,
