@@ -81,8 +81,14 @@ log_dest file $WORK/broker.log
 log_type all
 EOF
 
+# Run from a copy, because Ubuntu 26.04's apparmor package confines /usr/sbin/mosquitto to config
+# under /etc/mosquitto, so the real binary cannot read the files above ("Unable to open config
+# file"). AppArmor attaches profiles by path; a copy here runs unconfined, like any other program
+# of this user, and needs no sudo.
+cp "$(command -v mosquitto)" "$WORK/mosquitto"
+
 start_broker() {
-  mosquitto -c "$WORK/mosquitto.conf" &
+  "$WORK/mosquitto" -c "$WORK/mosquitto.conf" &
   BROKER=$!
   wait_until 10 port_open "$BROKER_PORT" || echo "      the broker did not come up"
 }

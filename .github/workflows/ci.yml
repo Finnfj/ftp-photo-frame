@@ -67,6 +67,12 @@ jobs:
       # Everything listens on 127.0.0.1 with throwaway credentials.
       - run: bash scripts/mqtt-checks.sh
 
+      # The first run here failed on an AppArmor profile nobody had heard of, so a failure shows
+      # whether one is in the way again
+      - name: AppArmor denials, if any
+        if: failure()
+        run: sudo dmesg | grep 'apparmor="DENIED"' | tail -n 20 || true
+
   build:
     name: Release binary for aarch64
     runs-on: ubuntu-latest
