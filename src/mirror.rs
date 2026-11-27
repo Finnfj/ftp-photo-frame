@@ -85,25 +85,27 @@ impl Renderer {
     /// Identifies what this renderer produces. Stored beside each render so that a frame moved to
     /// a different screen re-renders rather than serving images cut for the old one.
     fn signature(&self) -> String {
-        format!("v1-{}-q{}", self.longest_edge, self.quality)
+        format!("v2-{}-q{}", self.longest_edge, self.quality)
     }
 
-    fn render(&self, original: &[u8]) -> Result<Vec<u8>> {
+    /// [None] when the photo is already small enough to decode cheaply, in which case there is
+    /// nothing to gain: re-encoding it would cost a generation of quality, and on a photo from a
+    /// messaging app it produced a file *larger* than the original on the real album.
+    fn render(&self, original: &[u8]) -> Result<Option<Vec<u8>>> {
         let image = crate::img::load_from_memory(original)?;
         let (width, height) = (image.width(), image.height());
         let longest = width.max(height);
-        let image = if longest > self.longest_edge {
-            let scale = f64::from(self.longest_edge) / f64::from(longest);
-            let target = |edge: u32| ((f64::from(edge) * scale).round() as u32).max(1);
-            crate::img::Framed::resize(&image, target(width), target(height))
-        } else {
-            image
-        };
+        if longest <= self.longest_edge {
+            return Ok(None);
+        }
+        let scale = f64::from(self.longest_edge) / f64::from(longest);
+        let target = |edge: u32| ((f64::from(edge) * scale).round() as u32).max(1);
+        let image = crate::img::Framed::resize(&image, target(width), target(height));
         let mut rendered = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut rendered, self.quality)
             /* JPEG has no alpha channel, and a screenshot in the album would otherwise fail here */
             .encode_image(&image.to_rgb8())?;
-        Ok(rendered)
+        Ok(Some(rendered))
     }
 }
 
@@ -623,13 +625,22 @@ impl<A: ApiClient> Mirror<A> {
             .ok_or_else(|| anyhow!("its name is too long to keep on disk"))?;
         let bytes = fs::read(&original)
             .with_context(|| format!("Could not read {}", original.display()))?;
-        let rendered = renderer.render(&bytes)?;
-        store(&rendered_file, &rendered)?;
+        match renderer.render(&bytes)? {
+            Some(rendered) => {
+                store(&rendered_file, &rendered)?;
+                log::debug!("Scaled {key} for the screen ({} bytes)", rendered.len());
+            }
+            None => {
+                /* Already small enough. Any rendering left from an earlier screen is now just a
+                 * worse copy of the photo, so it goes. */
+                let _ = fs::remove_file(&rendered_file);
+                log::debug!("{key} is already small enough to show as it is");
+            }
+        }
         let mut state = self.lock();
         if let Some(entry) = state.index.entries.get_mut(key) {
             entry.render = Some(signature.to_string());
         }
-        log::debug!("Scaled {key} for the screen ({} bytes)", rendered.len());
         Ok(())
     }
 
@@ -1663,6 +1674,39 @@ mod tests {
         assert!(
             mirror.lock().index.entries["a.jpg"].render.is_some(),
             "and then made again from the new bytes"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// On the real album a photo from a messaging app re-encoded to 194 KB from 114 KB: bigger
+    /// than the original, and a generation of quality worse, for a decode that was already cheap.
+    #[test]
+    fn a_photo_already_small_enough_is_left_alone() {
+        let directory = temporary_directory("already-small");
+        let screen = {
+            let image = crate::img::load_from_memory(PHOTO).unwrap();
+            (image.width() * 4, image.height() * 4)
+        };
+        let mirror = open_with_screen(FakeApiClient::with_album(&["a.jpg"]), &directory, screen);
+        let photos = mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+        while mirror.work_while_idle() {}
+
+        assert_eq!(
+            fs::read_dir(directory.join("renders")).unwrap().count(),
+            0,
+            "there is nothing to gain by re-encoding it, so nothing should have been written"
+        );
+        assert!(
+            mirror.lock().index.entries["a.jpg"].render.is_some(),
+            "and it must be marked as considered, or it is reconsidered every pass for ever"
+        );
+        assert_eq!(
+            mirror
+                .get_photo_bytes(&photos[0], SourceSize::L)
+                .unwrap()
+                .len(),
+            PHOTO.len(),
+            "the original is what gets shown"
         );
         let _ = fs::remove_dir_all(&directory);
     }
