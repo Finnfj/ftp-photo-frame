@@ -27,15 +27,32 @@ _Avoid_: Cycle, loop, iteration
 
 **Stall**:
 The frame has stopped changing photos while the process is still alive and still answering
-requests. Distinct from a crash, where the process is gone, and from standby, where the display
-is deliberately off. Worth its own word because the three look identical from across the room and
-want completely different responses.
+requests, without anybody having asked it to. Distinct from a crash, where the process is gone,
+from standby, where the display is deliberately off, and from paused, where somebody asked for the
+photo to stay. Worth its own word because they all look alike from across the room and want
+completely different responses.
 _Avoid_: Hang, freeze, lock-up
 
+**Motion**:
+The motion sensor has seen movement within the hold time: on as soon as movement is seen, and
+clear once nothing has moved for the hold time. The hold time belongs to the frame, not to the
+sensor hardware, which is set to its shortest hold.
+_Avoid_: Presence, occupancy, activity
+
 **Standby**:
-The display switched off because nobody is there to watch it, with the slideshow paused alongside
-it. A frame in standby is working, not stalled.
+The display switched off because motion has been clear for the standby timeout, with the slideshow
+paused alongside it. A frame in standby is working, not stalled.
 _Avoid_: Sleep, idle, off
+
+**Display mode**:
+Whether the display follows motion (automatic, the default) or somebody has set it to stay on or
+off regardless of motion. A display that is off because of the display mode is not in standby.
+_Avoid_: Override, display switch, power mode
+
+**Paused**:
+The slideshow keeps showing the current photo because somebody asked it to, with the display left
+on. Distinct from standby, where nobody is there, and from a stall, where nobody asked.
+_Avoid_: Frozen, held, stopped
 
 **Web app**:
 The page the frame serves on the local network for managing the album it is showing: browsing,
