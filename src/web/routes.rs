@@ -6,6 +6,7 @@
 use std::{io::Read, net::SocketAddr, sync::Arc, thread::sleep, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use bytes::Bytes;
 use serde_json::json;
 use subtle::ConstantTimeEq;
 
@@ -150,6 +151,31 @@ pub struct AppState<T> {
     pub files: FtpFiles<T>,
     pub thumbnails: Thumbnails,
     pub diagnostics: Arc<Diagnostics>,
+    /// Where the slideshow's mirrored originals are, when there is a mirror. Previews are made
+    /// from these rather than fetched, which is why the gallery keeps working with the server
+    /// away -- and why making one no longer depends on an FTP partial transfer.
+    pub mirror_photos: Option<std::path::PathBuf>,
+}
+
+impl<T> AppState<T> {
+    /// The first `max_bytes` of a mirrored photo, where the album is on the card.
+    fn mirrored_head(&self, path: &str, max_bytes: usize) -> Option<Bytes> {
+        use std::io::Read as _;
+        let file = crate::mirror::mirrored_photo(self.mirror_photos.as_ref()?, path)?;
+        let mut head = Vec::new();
+        std::fs::File::open(file)
+            .ok()?
+            .take(max_bytes as u64)
+            .read_to_end(&mut head)
+            .ok()?;
+        (!head.is_empty()).then(|| Bytes::from(head))
+    }
+
+    fn mirrored_whole(&self, path: &str) -> Option<Bytes> {
+        let file = crate::mirror::mirrored_photo(self.mirror_photos.as_ref()?, path)?;
+        let bytes = std::fs::read(file).ok()?;
+        (!bytes.is_empty()).then(|| Bytes::from(bytes))
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -213,10 +239,22 @@ pub fn handle<T: FtpTransport>(
 
         (Some(Method::Get), "/api/thumbnail") => {
             let path = raw(&url, "path");
+            /* From the card when the album is mirrored there, from the server when it is not.
+             * Reading the beginning of a local file costs nothing and cannot half-fail, where the
+             * same thing over FTP needs a partial transfer -- which on this project's own server
+             * means an abort that leaves the session unusable. */
             match state.thumbnails.get(
                 &path,
-                || state.files.read_head(&path, PREVIEW_HEAD_BYTES),
-                || state.files.read(&path),
+                || {
+                    state
+                        .mirrored_head(&path, PREVIEW_HEAD_BYTES)
+                        .map_or_else(|| state.files.read_head(&path, PREVIEW_HEAD_BYTES), Ok)
+                },
+                || {
+                    state
+                        .mirrored_whole(&path)
+                        .map_or_else(|| state.files.read(&path), Ok)
+                },
             ) {
                 Ok(bytes) => Response::thumbnail(bytes.to_vec()),
                 Err(error) => failed(error),
@@ -521,6 +559,7 @@ mod tests {
             ),
             thumbnails: Thumbnails::new(1024 * 1024),
             diagnostics: Arc::new(Diagnostics::new()),
+            mirror_photos: None,
         }
     }
 
@@ -993,5 +1032,80 @@ mod tests {
                 .iter()
                 .any(|(name, value)| *name == "Cache-Control" && value.contains("max-age"))
         );
+    }
+
+    /* Previews made from the mirrored album */
+
+    use anyhow::anyhow;
+    use std::{fs, path::Path};
+
+    fn with_mirrored(
+        state: AppState<MockFtpTransport>,
+        photos: &Path,
+    ) -> AppState<MockFtpTransport> {
+        AppState {
+            mirror_photos: Some(photos.to_path_buf()),
+            ..state
+        }
+    }
+
+    fn a_mirror_holding(name: &str) -> std::path::PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "syno-photo-frame-web-mirror-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join(name), crate::web::thumbnails::TEST_JPEG).unwrap();
+        directory
+    }
+
+    /// The gallery's whole reason for touching the server was to make previews. With the album on
+    /// the card it does not need to, which is what lets the gallery work while the server is away.
+    #[test]
+    fn a_preview_is_made_from_the_mirrored_album_without_asking_the_server() {
+        let photos = a_mirror_holding("a.jpg");
+        /* A transport that fails anything it is asked, standing in for a server that is not there */
+        let mut transport = MockFtpTransport::new();
+        transport.expect_is_connected().return_const(false);
+        transport
+            .expect_connect()
+            .returning(|_, _| Err(anyhow!("the server is not answering")));
+
+        let response = answer(
+            &with_mirrored(state(transport), &photos),
+            &request(Method::Get, "/api/thumbnail?path=a.jpg"),
+        );
+
+        assert_eq!(
+            response.status, 200,
+            "the photo is on the card, so there was nothing to ask the server for"
+        );
+        assert_eq!(response.content_type, "image/jpeg");
+        assert!(!response.body.is_empty());
+        let _ = fs::remove_dir_all(&photos);
+    }
+
+    /// A photo the mirror has not got yet still has to get a preview, the old way.
+    #[test]
+    fn a_photo_that_is_not_mirrored_still_falls_back_to_the_server() {
+        let photos = a_mirror_holding("a.jpg");
+        let mut transport = MockFtpTransport::new();
+        transport.expect_is_connected().return_const(true);
+        transport
+            .expect_retrieve_head()
+            .return_once(|_, _| Ok(Bytes::from_static(crate::web::thumbnails::TEST_JPEG)));
+        transport
+            .expect_retrieve()
+            .return_once(|_| Ok(Bytes::from_static(crate::web::thumbnails::TEST_JPEG)));
+
+        let response = answer(
+            &with_mirrored(state(transport), &photos),
+            &request(Method::Get, "/api/thumbnail?path=not-mirrored.jpg"),
+        );
+
+        assert_eq!(response.status, 200);
+        let _ = fs::remove_dir_all(&photos);
     }
 }

@@ -375,8 +375,7 @@ impl<A: ApiClient> Mirror<A> {
     }
 
     fn file_for(&self, key: &str) -> Option<PathBuf> {
-        let name = percent_encoding::utf8_percent_encode(key, ESCAPED_IN_FILE_NAMES).to_string();
-        (name.len() <= LONGEST_FILE_NAME).then(|| self.photos.join(name))
+        mirrored_photo(&self.photos, key)
     }
 
     /// Lists the album if a listing is due, then spends up to the budget downloading what is
@@ -875,6 +874,22 @@ impl<A: ApiClient> ApiClient for Mirror<A> {
                 .and_then(|entry| entry.fingerprint.clone()),
         }
     }
+}
+
+/// The file a mirrored photo lives in, for anything outside the mirror that would rather read
+/// the album from the card than from the server.
+///
+/// Free function rather than a method because the web app needs it while the mirror itself is
+/// owned by the photo fetcher, and because it is the one piece of the layout worth sharing: the
+/// name is the photo's own path, escaped.
+pub fn mirrored_photo(photos: &Path, key: &str) -> Option<PathBuf> {
+    let name = percent_encoding::utf8_percent_encode(key, ESCAPED_IN_FILE_NAMES).to_string();
+    (name.len() <= LONGEST_FILE_NAME).then(|| photos.join(name))
+}
+
+/// Where [Mirror] keeps the originals, given the directory it was opened in.
+pub fn photos_directory(mirror_directory: &Path) -> PathBuf {
+    mirror_directory.join("photos")
 }
 
 /// Writes `bytes` to `file`, and does not publish the name until the bytes are on the card.

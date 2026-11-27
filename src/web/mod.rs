@@ -48,6 +48,7 @@ pub fn state(
     refresh: Refresh,
     diagnostics: Arc<Diagnostics>,
     thumbnail_cache: Option<std::path::PathBuf>,
+    mirror_photos: Option<std::path::PathBuf>,
 ) -> AppState<SuppaFtpTransport> {
     let mut thumbnails = Thumbnails::new(THUMBNAIL_CACHE_BYTES);
     if let Some(directory) = thumbnail_cache {
@@ -59,6 +60,7 @@ pub fn state(
         files: FtpFiles::new(session, SuppaFtpTransport::new(timeout), refresh),
         thumbnails,
         diagnostics,
+        mirror_photos,
     }
 }
 
@@ -220,6 +222,9 @@ mod tests {
             files: FtpFiles::new(fake_session(), transport, refresh.clone()),
             thumbnails: Thumbnails::new(1024 * 1024),
             diagnostics: Arc::new(Diagnostics::new()),
+            /* These tests exercise the server against a fake FTP transport, so there is
+             * nothing mirrored to read from */
+            mirror_photos: None,
         };
         std::thread::spawn(move || serve(server, state));
         (address, refresh)
@@ -303,6 +308,9 @@ mod tests {
             files: FtpFiles::new(fake_session(), transport, Refresh::default()),
             thumbnails: Thumbnails::new(1024 * 1024),
             diagnostics: Arc::new(Diagnostics::new()),
+            /* These tests exercise the server against a fake FTP transport, so there is
+             * nothing mirrored to read from */
+            mirror_photos: None,
         };
         println!("Open http://127.0.0.1:8099/ and log in as {USER} / {PASSWORD}");
         serve(server, state);

@@ -155,6 +155,7 @@ where
     /* Asked once, here, because the mirror scales photos for this screen and has to know how
      * big it is before any of them arrive. */
     let screen_size = sdl.size();
+    let mirror_directory = chosen_mirror_directory(cli)?;
     let backend = if matches!(cli.backend, Backend::Auto) {
         api_client::detect_backend(&cli.share_link)?
     } else {
@@ -177,6 +178,7 @@ where
                     .with_password(&cli.password),
                 &diagnostics,
                 screen_size,
+                &mirror_directory,
             )?,
             sdl,
             random,
@@ -194,6 +196,7 @@ where
                 ImmichApiClient::build(http_client, &cli.share_link)?.with_password(&cli.password),
                 &diagnostics,
                 screen_size,
+                &mirror_directory,
             )?,
             sdl,
             random,
@@ -210,12 +213,23 @@ where
                 &cli.share_link,
             )?
             .with_password(&cli.password);
-            let refresh = start_web_app(cli, &api_client, Arc::clone(&diagnostics))?;
+            let refresh = start_web_app(
+                cli,
+                &api_client,
+                Arc::clone(&diagnostics),
+                Some(mirror::photos_directory(&mirror_directory)),
+            )?;
             /* The web app keeps talking to the server: it exists to change what is in the album,
              * which the mirror cannot do. Only the slideshow is moved onto the mirror. */
             slideshow_loop(
                 cli,
-                mirrored(cli, api_client, &diagnostics, screen_size)?,
+                mirrored(
+                    cli,
+                    api_client,
+                    &diagnostics,
+                    screen_size,
+                    &mirror_directory,
+                )?,
                 sdl,
                 random,
                 update_check_receiver,
@@ -237,6 +251,7 @@ fn start_web_app<T: crate::ftp::FtpTransport>(
     cli: &Cli,
     api_client: &FtpApiClient<T>,
     diagnostics: Arc<Diagnostics>,
+    mirror_photos: Option<std::path::PathBuf>,
 ) -> Result<Option<Refresh>> {
     let Some(password) = &cli.web_password else {
         return Ok(None);
@@ -257,6 +272,7 @@ fn start_web_app<T: crate::ftp::FtpTransport>(
         refresh.clone(),
         diagnostics,
         thumbnail_cache_directory(),
+        mirror_photos,
     );
     thread::Builder::new()
         .name("web".to_string())
@@ -296,26 +312,33 @@ fn mirror_directory() -> Option<std::path::PathBuf> {
 
 /// Wraps a backend in the local mirror, so that the slideshow reads photos from disk and has no
 /// route to the server at all. See [mirror] and ADR 0002.
-fn mirrored<A: api_client::ApiClient>(
-    cli: &Cli,
-    api_client: A,
-    diagnostics: &Arc<Diagnostics>,
-    screen_size: (u32, u32),
-) -> Result<mirror::Mirror<A>> {
-    let directory = cli
-        .mirror_directory
+/// Where the album is mirrored: what was asked for, or the usual place.
+///
+/// Worked out once per run, because both the slideshow and the web app have to agree on it -- the
+/// gallery makes its previews from the very files the slideshow shows.
+fn chosen_mirror_directory(cli: &Cli) -> Result<std::path::PathBuf> {
+    cli.mirror_directory
         .clone()
         .or_else(mirror_directory)
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "Nowhere to keep the mirrored album: neither --mirror-dir nor XDG_DATA_HOME nor                  HOME is set."
             )
-        })?;
+        })
+}
+
+fn mirrored<A: api_client::ApiClient>(
+    cli: &Cli,
+    api_client: A,
+    diagnostics: &Arc<Diagnostics>,
+    screen_size: (u32, u32),
+    directory: &std::path::Path,
+) -> Result<mirror::Mirror<A>> {
     let policy = mirror::Policy {
         sync_interval: Duration::from_secs(u64::from(cli.sync_interval_minutes) * 60),
         ..mirror::Policy::default()
     };
-    Ok(mirror::Mirror::open(api_client, &directory, policy)?
+    Ok(mirror::Mirror::open(api_client, directory, policy)?
         .with_diagnostics(Some(Arc::clone(diagnostics)))
         .with_renderer(Some(mirror::Renderer::for_screen(screen_size))))
 }
@@ -325,6 +348,7 @@ fn start_web_app<T>(
     cli: &Cli,
     _: &FtpApiClient<T>,
     _: Arc<Diagnostics>,
+    _: Option<std::path::PathBuf>,
 ) -> Result<Option<Refresh>> {
     if cli.web_password.is_some() {
         bail!(
