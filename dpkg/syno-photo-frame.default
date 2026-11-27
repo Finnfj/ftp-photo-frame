@@ -27,6 +27,10 @@ SYNO_PHOTO_FRAME_ARGS=""
 # supports it. The connection is not encrypted, so use a password you use nowhere else.
 #SYNO_PHOTO_FRAME_WEB_PASSWORD=
 
+# Password for the MQTT broker, when the frame is shown in Home Assistant with --mqtt-broker and
+# --mqtt-user in the arguments above. Read only from here, never from the command line.
+#SYNO_PHOTO_FRAME_MQTT_PASSWORD=
+
 # How much the frame writes to the journal. The default is info; debug adds a line before and
 # after every download, listing and upload, which is what makes a transfer that started and never
 # finished visible. Worth turning on while chasing a frame that stops.

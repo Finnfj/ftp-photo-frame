@@ -19,6 +19,7 @@ use std::{
 pub const FETCHER: &str = "photo-fetcher";
 pub const DISPLAY: &str = "display";
 pub const WEB: &str = "web";
+pub const MQTT: &str = "mqtt";
 
 /// What one thread is doing, and since when
 #[derive(Debug, Clone)]

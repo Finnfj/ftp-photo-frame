@@ -228,6 +228,50 @@ pub struct Cli {
         requires = "web_password"
     )]
     pub web_bind: SocketAddr,
+
+    /// MQTT broker to publish the frame to Home Assistant through, e.g. mqtt://homeassistant.local
+    ///
+    /// The frame announces itself through Home Assistant's MQTT discovery, as a device with its
+    /// motion sensor, display state and diagnostics. The broker password is read from the
+    /// SYNO_PHOTO_FRAME_MQTT_PASSWORD environment variable only, never from the command line.
+    /// Plain MQTT, port 1883 unless given. Requires a build with the "mqtt" feature
+    #[arg(long = "mqtt-broker", value_name = "URL")]
+    pub mqtt_broker: Option<Url>,
+
+    /// User name for the MQTT broker. Requires --mqtt-broker
+    #[arg(long = "mqtt-user", value_name = "USER", requires = "mqtt_broker")]
+    pub mqtt_user: Option<String>,
+
+    /// The frame's ID in MQTT topics and Home Assistant. Requires --mqtt-broker
+    ///
+    /// Defaults to this machine's host name. Lower-case letters, digits, '-' and '_' only. Changing
+    /// it makes the frame a new device in Home Assistant
+    #[arg(
+        long = "mqtt-device-id",
+        value_name = "ID",
+        requires = "mqtt_broker",
+        value_parser = try_parse_device_id)]
+    pub mqtt_device_id: Option<String>,
+
+    /// Topic prefix Home Assistant listens on for MQTT discovery. Requires --mqtt-broker
+    #[arg(
+        long = "mqtt-discovery-prefix",
+        value_name = "PREFIX",
+        default_value = "homeassistant",
+        requires = "mqtt_broker"
+    )]
+    pub mqtt_discovery_prefix: String,
+}
+
+fn try_parse_device_id(arg: &str) -> Result<String> {
+    if arg.is_empty()
+        || !arg
+            .chars()
+            .all(|c| matches!(c, 'a'..='z' | '0'..='9' | '-' | '_'))
+    {
+        bail!("must be lower-case letters, digits, '-' and '_' only")
+    }
+    Ok(arg.to_string())
 }
 
 fn try_parse_web_password(arg: &str) -> Result<String> {
@@ -432,6 +476,38 @@ mod tests {
             assert!(
                 Cli::try_parse_from(["syno-photo-frame", SHARE_LINK, &argument]).is_err(),
                 "{argument} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn mqtt_options_other_than_the_broker_require_it() {
+        for argument in [
+            "--mqtt-user=frame",
+            "--mqtt-device-id=frame",
+            "--mqtt-discovery-prefix=ha",
+        ] {
+            assert!(
+                Cli::try_parse_from(["syno-photo-frame", SHARE_LINK, argument]).is_err(),
+                "{argument} without --mqtt-broker must be refused"
+            );
+        }
+        assert!(Cli::try_parse_from(["syno-photo-frame", SHARE_LINK]).is_ok());
+    }
+
+    #[test]
+    fn a_device_id_that_would_not_fit_a_topic_is_refused() {
+        for id in ["", "Display", "living room", "a/b", "frame+1"] {
+            let argument = format!("--mqtt-device-id={id}");
+            assert!(
+                Cli::try_parse_from([
+                    "syno-photo-frame",
+                    SHARE_LINK,
+                    "--mqtt-broker=mqtt://broker",
+                    &argument
+                ])
+                .is_err(),
+                "{id:?} must be refused"
             );
         }
     }

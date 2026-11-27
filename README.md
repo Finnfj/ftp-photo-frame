@@ -314,16 +314,17 @@ cargo build --release
 
 The binary is then located at `target/release/syno-photo-frame`.
 
-Three optional features are not built by default, because most setups
+Four optional features are not built by default, because most setups
 do not need them: `ftps` for reading photos over FTPS (see
 [Alternative: FTP Server](#alternative-ftp-server)), `web` for
 managing the photos from a phone or a laptop (see [Web
-App](#web-app)), and `motion-sensor` for switching the display off
-while nobody is around (see [Motion Sensor](#motion-sensor)). Enable
-any combination of them:
+App](#web-app)), `motion-sensor` for switching the display off while
+nobody is around (see [Motion Sensor](#motion-sensor)), and `mqtt` for
+showing the frame in Home Assistant (see [Home
+Assistant](#home-assistant)). Enable any combination of them:
 
 ```bash
-cargo install syno-photo-frame --features ftps,web,motion-sensor
+cargo install syno-photo-frame --features ftps,web,motion-sensor,mqtt
 ```
 
 ##### Alternative: Build With Docker
@@ -511,6 +512,53 @@ syno-photo-frame {share link} --motion-sensor-gpio 23     --display-power-comman
 
 The display is always switched back on when the app exits, so quitting
 it never leaves a dark screen behind.
+
+### Home Assistant
+
+The frame can show up in [Home Assistant](https://www.home-assistant.io/)
+as a device of its own, through an MQTT broker. Home Assistant finds it
+by itself (MQTT discovery), so nothing has to be configured on the Home
+Assistant side beyond the broker. The device has:
+
+- **Motion**: the motion sensor, if there is one (see [Motion
+  Sensor](#motion-sensor)), including the frame's hold time. It shows as
+  unavailable while the sensor cannot be read.
+- **Display**: whether the frame has the display switched on.
+- **Stalled**: a problem sensor that comes on when the photo has not
+  changed for three intervals while the display is on.
+- Diagnostics: time since the last photo change, how long ago the album
+  last reached the server, and the size of the album and of the frame's
+  copy of it. These are ages rather than dates on purpose: a Raspberry
+  Pi has no clock that survives a power cut.
+
+The whole device shows as unavailable when the frame crashes or loses
+its network, within about 45 seconds.
+
+1. Install the Mosquitto broker add-on in Home Assistant, create a Home
+   Assistant user for the frame, and add the MQTT integration if Home
+   Assistant does not offer it by itself.
+2. Build the app with the `mqtt` feature (see [Option 2: Build From
+   Source](#option-2-build-from-source)):
+
+   ```bash
+   cargo install syno-photo-frame --features mqtt
+   ```
+
+3. Point the app at the broker. The password is read only from the
+   `SYNO_PHOTO_FRAME_MQTT_PASSWORD` environment variable, never from the
+   command line, where every user of the machine could read it:
+
+   ```bash
+   SYNO_PHOTO_FRAME_MQTT_PASSWORD='secret' syno-photo-frame {share link} \
+       --mqtt-broker mqtt://homeassistant.local --mqtt-user frame
+   ```
+
+The device is named after the machine's host name; `--mqtt-device-id`
+picks another ID, and `--mqtt-discovery-prefix` is there for a Home
+Assistant that does not use the default `homeassistant`. The connection
+is plain MQTT without TLS. The frame keeps running when the broker is
+away and reconnects by itself; the web app's status page shows what the
+connection is doing.
 
 ### Start from a Random Photo and in Random Order
 

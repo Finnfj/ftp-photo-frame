@@ -33,6 +33,8 @@ ftps = ["dep:rustls", "dep:rustls-platform-verifier", "suppaftp/rustls-aws-lc-rs
 motion-sensor = ["dep:rppal"]
 # Local network web app for managing the photos on the FTP server, see --web-password
 web = ["dep:tiny_http", "dep:base64", "dep:subtle", "dep:url"]
+# Home Assistant integration over MQTT, see --mqtt-broker and ADR 0003
+mqtt = ["dep:rumqttc"]
 
 [dependencies]
 anyhow = "1.*"
@@ -63,6 +65,9 @@ tiny_http = { version = "0.12.*", optional = true, default-features = false }
 base64 = { version = "0.22.*", optional = true }
 subtle = { version = "2.6.*", optional = true }
 url = { version = "2.5.*", optional = true }
+# MQTT client for the Home Assistant integration. Without TLS: the broker sits on the same LAN as
+# the frame, and rumqttc's TLS would compile in a second rustls-webpki next to reqwest's.
+rumqttc = { version = "0.25.*", optional = true, default-features = false }
 
 # Raspberry Pi GPIO access, needed by the optional motion sensor support
 [target.'cfg(target_os = "linux")'.dependencies]

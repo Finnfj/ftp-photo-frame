@@ -62,6 +62,8 @@ mod img;
 mod info_box;
 mod metadata;
 pub mod mirror;
+#[cfg(feature = "mqtt")]
+mod mqtt;
 mod rand;
 mod slideshow;
 mod transition;
@@ -92,7 +94,18 @@ where
     let current_image = show_welcome_screen(cli, sdl)?;
     let diagnostics = Arc::new(Diagnostics::new());
     let frame_state = Arc::new(FrameState::new(Settings::from_cli(cli)));
+    let has_motion_sensor = standby.has_sensor();
     let standby = standby.start(&frame_state)?;
+    /* Held until the slideshow ends, so that the frame says goodbye to Home Assistant on the way
+     * out */
+    let _mqtt = start_mqtt(
+        cli,
+        env,
+        this_crate_version,
+        has_motion_sensor,
+        &frame_state,
+        &diagnostics,
+    )?;
 
     thread::scope::<'_, _, Result<()>>(|thread_scope| {
         let (update_check_sender, update_check_receiver) = mpsc::sync_channel(1);
@@ -350,6 +363,70 @@ fn mirrored<A: api_client::ApiClient>(
     Ok(mirror::Mirror::open(api_client, directory, policy)?
         .with_diagnostics(Some(Arc::clone(diagnostics)))
         .with_renderer(Some(mirror::Renderer::for_screen(screen_size))))
+}
+
+/// Starts publishing the frame to Home Assistant. [None] when no `--mqtt-broker` was given.
+#[cfg(feature = "mqtt")]
+fn start_mqtt(
+    cli: &Cli,
+    env: &impl Env,
+    version: &str,
+    has_motion_sensor: bool,
+    frame_state: &Arc<FrameState>,
+    diagnostics: &Arc<Diagnostics>,
+) -> Result<Option<mqtt::Mqtt>> {
+    let Some(broker) = &cli.mqtt_broker else {
+        return Ok(None);
+    };
+    let (host, port) =
+        mqtt::parse_broker(broker).map_err(|error| anyhow!("--mqtt-broker {broker} {error}"))?;
+    let password = env.var(mqtt::PASSWORD_VARIABLE).ok();
+    if cli.mqtt_user.is_some() && password.is_none() {
+        log::warn!(
+            "--mqtt-user is given but {} is not set, so the broker is asked with an empty password",
+            mqtt::PASSWORD_VARIABLE
+        );
+    }
+    let id = cli
+        .mqtt_device_id
+        .clone()
+        .unwrap_or_else(mqtt::default_device_id);
+    let config = mqtt::Config {
+        host,
+        port,
+        user: cli.mqtt_user.clone(),
+        password,
+        discovery_prefix: cli.mqtt_discovery_prefix.clone(),
+        device: mqtt::Device {
+            name: format!("Photo frame ({id})"),
+            id,
+            version: version.to_string(),
+        },
+        has_motion_sensor,
+    };
+    Ok(Some(mqtt::start(
+        config,
+        Arc::clone(frame_state),
+        Arc::clone(diagnostics),
+    )?))
+}
+
+#[cfg(not(feature = "mqtt"))]
+fn start_mqtt(
+    cli: &Cli,
+    _: &impl Env,
+    _: &str,
+    _: bool,
+    _: &Arc<FrameState>,
+    _: &Arc<Diagnostics>,
+) -> Result<Option<()>> {
+    if cli.mqtt_broker.is_some() {
+        bail!(
+            "--mqtt-broker requires a build with MQTT support. Reinstall with \
+             `cargo install syno-photo-frame --features mqtt`."
+        )
+    }
+    Ok(None)
 }
 
 #[cfg(not(feature = "web"))]

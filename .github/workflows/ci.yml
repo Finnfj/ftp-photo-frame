@@ -41,6 +41,32 @@ jobs:
 
       - run: cargo test --locked --all-features
 
+  mqtt:
+    name: Home Assistant over MQTT, end to end
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The broker and the FTP server the script stands up next to a headless frame
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --assume-yes --no-install-recommends \
+            cmake libsdl2-dev libsdl2-gfx-dev libsdl2-ttf-dev \
+            mosquitto mosquitto-clients python3-pyftpdlib
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # web as well as mqtt, because the script reads the connection's state from /api/status
+      - run: cargo build --locked --features mqtt,web
+
+      # A real broker in between, which the unit tests in src/mqtt cannot have: discovery, Home
+      # Assistant's birth message, a broker restart, a clean exit and a killed frame's last will.
+      # Everything listens on 127.0.0.1 with throwaway credentials.
+      - run: bash scripts/mqtt-checks.sh
+
   build:
     name: Release binary for aarch64
     runs-on: ubuntu-latest

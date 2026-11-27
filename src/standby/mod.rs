@@ -95,6 +95,11 @@ impl Standby {
         Self(Some((sensor, display_power)))
     }
 
+    /// Whether there is a motion sensor at all, which decides whether motion is reported anywhere
+    pub fn has_sensor(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// Starts the motion thread, and hands back what the slideshow loop uses to switch the display
     pub fn start(self, frame_state: &Arc<FrameState>) -> Result<StandbySwitch> {
         let Some((sensor, display_power)) = self.0 else {
