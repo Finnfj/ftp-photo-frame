@@ -472,6 +472,22 @@ syno-photo-frame {share link} --motion-sensor-gpio 23 --motion-sensor-timeout 30
 
 The user running the app has to be a member of the `gpio` group.
 
+The HC-SR501 keeps its output high for a while after it last saw
+movement, set with the trimpot marked TIME. Turn that trimpot to its
+shortest setting (about 3 seconds) and set the hold time in the app
+instead, with `--motion-hold`: the app can lengthen the sensor's hold
+but never shorten it. Motion counts as on from the first movement until
+nothing has moved for the hold time, and the standby timeout starts only
+once motion has cleared. With `--motion-hold 60 --motion-sensor-timeout
+300`, the display goes off six minutes after the last movement:
+
+```bash
+syno-photo-frame {share link} --motion-sensor-gpio 23 --motion-hold 60 --motion-sensor-timeout 300
+```
+
+The hold time defaults to 0, which leaves the sensor's own hold in
+charge, as before.
+
 The display is switched with `vcgencmd display_power {state}` by
 default, which works on Raspberry Pi OS with the KMS/FKMS driver. On
 other setups, use `--display-power-command` to provide something else,

@@ -32,6 +32,7 @@ use crate::{
     cli::{Backend, Cli},
     diagnostics::{DISPLAY, Diagnostics, FETCHER},
     env::Env,
+    frame_state::{FrameState, Settings},
     ftp::SuppaFtpTransport,
     http::{CookieStore, HttpClient},
     img::{DynamicImage, Framed},
@@ -39,7 +40,7 @@ use crate::{
     rand::Random,
     sdl::{Sdl, TextureIndex},
     slideshow::{Refresh, Slideshow},
-    standby::{DisplayState, Standby},
+    standby::{DisplayState, Standby, StandbySwitch},
     update::UpdateNotification,
 };
 
@@ -47,6 +48,7 @@ pub mod cli;
 pub mod diagnostics;
 pub mod env;
 pub mod error;
+pub mod frame_state;
 pub mod ftp;
 pub mod http;
 pub mod logging;
@@ -89,6 +91,8 @@ where
 {
     let current_image = show_welcome_screen(cli, sdl)?;
     let diagnostics = Arc::new(Diagnostics::new());
+    let frame_state = Arc::new(FrameState::new(Settings::from_cli(cli)));
+    let standby = standby.start(&frame_state)?;
 
     thread::scope::<'_, _, Result<()>>(|thread_scope| {
         let (update_check_sender, update_check_receiver) = mpsc::sync_channel(1);
@@ -110,6 +114,7 @@ where
             current_image,
             env,
             standby,
+            frame_state,
             diagnostics,
         )
     })
@@ -145,7 +150,8 @@ fn select_backend_and_start_slideshow<H, R>(
     update_check_receiver: Receiver<bool>,
     current_image: DynamicImage,
     env: &impl Env,
-    standby: Standby,
+    standby: StandbySwitch,
+    frame_state: Arc<FrameState>,
     diagnostics: Arc<Diagnostics>,
 ) -> Result<()>
 where
@@ -186,6 +192,7 @@ where
             current_image,
             env,
             standby,
+            frame_state,
             None,
             diagnostics,
         ),
@@ -204,6 +211,7 @@ where
             current_image,
             env,
             standby,
+            frame_state,
             None,
             diagnostics,
         ),
@@ -236,6 +244,7 @@ where
                 current_image,
                 env,
                 standby,
+                frame_state,
                 refresh,
                 diagnostics,
             )
@@ -373,7 +382,8 @@ fn slideshow_loop<A, R>(
     update_check_receiver: Receiver<bool>,
     mut current_image: DynamicImage,
     env: &impl Env,
-    mut standby: Standby,
+    mut standby: StandbySwitch,
+    frame_state: Arc<FrameState>,
     refresh: Option<Refresh>,
     diagnostics: Arc<Diagnostics>,
 ) -> Result<()>
@@ -382,7 +392,7 @@ where
     R: Random + Send,
 {
     /* Load the first photo as soon as it's ready. */
-    let mut last_change = Instant::now() - cli.photo_change_interval;
+    let mut last_change = Instant::now() - frame_state.snapshot().settings.photo_change_interval;
     let screen_size = sdl.size();
     let mut update_notification = UpdateNotification::new(screen_size, cli.rotation)?;
     let (photo_sender, photo_receiver) = mpsc::sync_channel(1);
@@ -421,7 +431,7 @@ where
             }
 
             let elapsed_display_duration = Instant::now() - last_change;
-            if elapsed_display_duration < cli.photo_change_interval {
+            if elapsed_display_duration < frame_state.snapshot().settings.photo_change_interval {
                 /* Reported so that the activity changes between photos. Without it the thread
                  * stays on "showing a photo" from the first one onwards, and its age -- the whole
                  * point of reporting it -- grows for ever on a perfectly healthy frame. */
@@ -1042,12 +1052,8 @@ mod tests {
             Ok(())
         });
 
-        let result = run_with_standby(&mut sdl_stub, || {
-            Standby::new(
-                motion_sensor(|| Ok(false)),
-                Box::new(display_power),
-                STANDBY_TIMEOUT,
-            )
+        let result = run_with_standby(&mut sdl_stub, STANDBY_TIMEOUT, || {
+            Standby::new(motion_sensor(|| Ok(false)), Box::new(display_power))
         });
 
         assert!(result.is_err_and(|e| e.is::<QuitEvent>()));
@@ -1107,11 +1113,10 @@ mod tests {
             Ok(())
         });
 
-        let result = run_with_standby(&mut sdl_stub, || {
+        let result = run_with_standby(&mut sdl_stub, STANDBY_TIMEOUT, || {
             Standby::new(
                 motion_sensor(|| Ok(MockClock::time() > MOTION_AT)),
                 Box::new(display_power),
-                STANDBY_TIMEOUT,
             )
         });
 
@@ -1180,7 +1185,11 @@ mod tests {
         );
     }
 
-    fn run_with_standby(sdl: &mut MockSdl, standby: impl FnOnce() -> Standby) -> Result<()> {
+    fn run_with_standby(
+        sdl: &mut MockSdl,
+        standby_timeout: Duration,
+        standby: impl FnOnce() -> Standby,
+    ) -> Result<()> {
         const SHARE_LINK: &str = "http://fake.dsm.addr/aa/sharing/FakeSharingId";
         const DISPLAY_INTERVAL: u64 = 30;
         debug_assert_eq!(START_TIME, Duration::from_secs(DISPLAY_INTERVAL));
@@ -1215,7 +1224,8 @@ mod tests {
          * so that it starts counting from the same point in time */
         MockClock::set_time(START_TIME);
         let cli_command = format!(
-            "syno-photo-frame {SHARE_LINK} --interval {DISPLAY_INTERVAL} --disable-update-check --transition none --splash assets/test_loading.jpeg"
+            "syno-photo-frame {SHARE_LINK} --interval {DISPLAY_INTERVAL} --motion-sensor-timeout {} --disable-update-check --transition none --splash assets/test_loading.jpeg",
+            standby_timeout.as_secs()
         );
 
         run(

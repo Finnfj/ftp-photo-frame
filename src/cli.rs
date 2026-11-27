@@ -42,7 +42,7 @@ pub struct Cli {
 
     /// Photo change interval in seconds
     ///
-    /// Must be greater or equal to 5. Note that it is only guaranteed that the display time will
+    /// Between 5 and 3600. Note that it is only guaranteed that the display time will
     /// not be shorter than specified value, but it may exceed this value if next photo fetching and
     /// processing takes longer time
     #[arg(
@@ -85,15 +85,28 @@ pub struct Cli {
     #[arg(long = "motion-sensor-gpio", value_name = "PIN")]
     pub motion_sensor_gpio: Option<u8>,
 
-    /// Time without detected motion after which the display is switched to standby, in seconds
+    /// Time motion has to be clear before the display is switched to standby, in seconds
     ///
-    /// Must be greater or equal to 5. Requires --motion-sensor-gpio
+    /// Counted from the moment motion clears, i.e. after --motion-hold. Between 5 and 3600.
+    /// Requires --motion-sensor-gpio
     #[arg(
         long = "motion-sensor-timeout",
         value_name = "SECONDS",
         default_value = "300",
         value_parser = try_parse_duration)]
     pub motion_sensor_timeout: Duration,
+
+    /// Time motion stays on after the last movement the sensor saw, in seconds
+    ///
+    /// The sensor board usually has a hold time of its own, set with a trimpot; turn that to its
+    /// shortest setting, because this can only lengthen it. Between 0 and 600. Requires
+    /// --motion-sensor-gpio
+    #[arg(
+        long = "motion-hold",
+        value_name = "SECONDS",
+        default_value = "0",
+        value_parser = try_parse_motion_hold)]
+    pub motion_hold: Duration,
 
     /// Command switching the display on and off. Requires --motion-sensor-gpio
     ///
@@ -235,12 +248,19 @@ fn try_parse_web_password(arg: &str) -> Result<String> {
 const MIN_SENSIBLE_PASSWORD_LENGTH: usize = 8;
 
 fn try_parse_duration(arg: &str) -> Result<Duration> {
+    try_parse_seconds(arg, 5..=3600)
+}
+
+fn try_parse_motion_hold(arg: &str) -> Result<Duration> {
+    try_parse_seconds(arg, 0..=600)
+}
+
+fn try_parse_seconds(arg: &str, range: std::ops::RangeInclusive<u64>) -> Result<Duration> {
     let seconds = arg.parse()?;
-    if seconds < 5 {
-        bail!("must not be less than 5")
-    } else {
-        Ok(Duration::from_secs(seconds))
+    if !range.contains(&seconds) {
+        bail!("must be between {} and {}", range.start(), range.end())
     }
+    Ok(Duration::from_secs(seconds))
 }
 
 /// Backend service hosting a shared photo album
@@ -369,6 +389,49 @@ mod tests {
                 ])
                 .is_ok(),
                 "argument was {argument}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_motion_hold_defaults_to_none() {
+        let cli = Cli::try_parse_from(["syno-photo-frame", SHARE_LINK]).unwrap();
+
+        assert_eq!(cli.motion_hold, Duration::ZERO);
+    }
+
+    #[test]
+    fn timing_options_accept_the_ends_of_their_ranges() {
+        for (option, value) in [
+            ("--interval", "5"),
+            ("--interval", "3600"),
+            ("--motion-sensor-timeout", "5"),
+            ("--motion-sensor-timeout", "3600"),
+            ("--motion-hold", "0"),
+            ("--motion-hold", "600"),
+        ] {
+            let argument = format!("{option}={value}");
+            assert!(
+                Cli::try_parse_from(["syno-photo-frame", SHARE_LINK, &argument]).is_ok(),
+                "{argument} must be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn timing_options_refuse_values_outside_their_ranges() {
+        for (option, value) in [
+            ("--interval", "4"),
+            ("--interval", "3601"),
+            ("--motion-sensor-timeout", "4"),
+            ("--motion-sensor-timeout", "3601"),
+            ("--motion-hold", "601"),
+            ("--motion-hold", "-1"),
+        ] {
+            let argument = format!("{option}={value}");
+            assert!(
+                Cli::try_parse_from(["syno-photo-frame", SHARE_LINK, &argument]).is_err(),
+                "{argument} must be refused"
             );
         }
     }

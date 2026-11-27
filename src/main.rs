@@ -71,7 +71,6 @@ fn init_and_run() -> Result<()> {
             Standby::new(
                 standby::new_motion_sensor(gpio_pin)?,
                 Box::new(display_power),
-                cli.motion_sensor_timeout,
             )
         }
     };
