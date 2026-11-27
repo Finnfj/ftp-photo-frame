@@ -217,7 +217,7 @@ where
                 cli,
                 &api_client,
                 Arc::clone(&diagnostics),
-                Some(mirror::photos_directory(&mirror_directory)),
+                Some(mirror::Album::in_directory(&mirror_directory)),
             )?;
             /* The web app keeps talking to the server: it exists to change what is in the album,
              * which the mirror cannot do. Only the slideshow is moved onto the mirror. */
@@ -251,7 +251,7 @@ fn start_web_app<T: crate::ftp::FtpTransport>(
     cli: &Cli,
     api_client: &FtpApiClient<T>,
     diagnostics: Arc<Diagnostics>,
-    mirror_photos: Option<std::path::PathBuf>,
+    mirror: Option<mirror::Album>,
 ) -> Result<Option<Refresh>> {
     let Some(password) = &cli.web_password else {
         return Ok(None);
@@ -272,7 +272,7 @@ fn start_web_app<T: crate::ftp::FtpTransport>(
         refresh.clone(),
         diagnostics,
         thumbnail_cache_directory(),
-        mirror_photos,
+        mirror,
     );
     thread::Builder::new()
         .name("web".to_string())
@@ -348,7 +348,7 @@ fn start_web_app<T>(
     cli: &Cli,
     _: &FtpApiClient<T>,
     _: Arc<Diagnostics>,
-    _: Option<std::path::PathBuf>,
+    _: Option<mirror::Album>,
 ) -> Result<Option<Refresh>> {
     if cli.web_password.is_some() {
         bail!(

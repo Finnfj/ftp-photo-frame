@@ -887,9 +887,24 @@ pub fn mirrored_photo(photos: &Path, key: &str) -> Option<PathBuf> {
     (name.len() <= LONGEST_FILE_NAME).then(|| photos.join(name))
 }
 
-/// Where [Mirror] keeps the originals, given the directory it was opened in.
-pub fn photos_directory(mirror_directory: &Path) -> PathBuf {
-    mirror_directory.join("photos")
+/// Where a mirrored album's files are, for anything outside the mirror that would rather read
+/// the album from the card than from the server.
+///
+/// The web app is the one such thing: it makes the gallery's previews from these, which is what
+/// lets the gallery work while the server is away.
+#[derive(Clone, Debug)]
+pub struct Album {
+    pub photos: PathBuf,
+    pub renders: PathBuf,
+}
+
+impl Album {
+    pub fn in_directory(mirror_directory: &Path) -> Self {
+        Self {
+            photos: mirror_directory.join("photos"),
+            renders: mirror_directory.join("renders"),
+        }
+    }
 }
 
 /// Writes `bytes` to `file`, and does not publish the name until the bytes are on the card.

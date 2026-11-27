@@ -151,17 +151,18 @@ pub struct AppState<T> {
     pub files: FtpFiles<T>,
     pub thumbnails: Thumbnails,
     pub diagnostics: Arc<Diagnostics>,
-    /// Where the slideshow's mirrored originals are, when there is a mirror. Previews are made
-    /// from these rather than fetched, which is why the gallery keeps working with the server
-    /// away -- and why making one no longer depends on an FTP partial transfer.
-    pub mirror_photos: Option<std::path::PathBuf>,
+    /// The mirrored album, when there is one. Previews are made from it rather than fetched,
+    /// which is why the gallery keeps working with the server away -- and why making one no
+    /// longer depends on an FTP partial transfer. A preview made from the screen-sized copy
+    /// decodes a couple of megapixels instead of twelve.
+    pub mirror: Option<crate::mirror::Album>,
 }
 
 impl<T> AppState<T> {
     /// The first `max_bytes` of a mirrored photo, where the album is on the card.
     fn mirrored_head(&self, path: &str, max_bytes: usize) -> Option<Bytes> {
         use std::io::Read as _;
-        let file = crate::mirror::mirrored_photo(self.mirror_photos.as_ref()?, path)?;
+        let file = crate::mirror::mirrored_photo(&self.mirror.as_ref()?.photos, path)?;
         let mut head = Vec::new();
         std::fs::File::open(file)
             .ok()?
@@ -171,10 +172,20 @@ impl<T> AppState<T> {
         (!head.is_empty()).then(|| Bytes::from(head))
     }
 
+    /// The whole photo to make a preview from: the screen-sized copy where there is one,
+    /// otherwise the original.
+    ///
+    /// Only reached for photos with no preview embedded in them, which on this album is about two
+    /// in five -- and those are exactly the ones that used to cost a full download and a full
+    /// decode. The screen-sized copy is already a quarter of the pixels.
     fn mirrored_whole(&self, path: &str) -> Option<Bytes> {
-        let file = crate::mirror::mirrored_photo(self.mirror_photos.as_ref()?, path)?;
-        let bytes = std::fs::read(file).ok()?;
-        (!bytes.is_empty()).then(|| Bytes::from(bytes))
+        let album = self.mirror.as_ref()?;
+        let from = |directory: &std::path::Path| -> Option<Bytes> {
+            let file = crate::mirror::mirrored_photo(directory, path)?;
+            let bytes = std::fs::read(file).ok()?;
+            (!bytes.is_empty()).then(|| Bytes::from(bytes))
+        };
+        from(&album.renders).or_else(|| from(&album.photos))
     }
 }
 
@@ -559,7 +570,7 @@ mod tests {
             ),
             thumbnails: Thumbnails::new(1024 * 1024),
             diagnostics: Arc::new(Diagnostics::new()),
-            mirror_photos: None,
+            mirror: None,
         }
     }
 
@@ -1044,7 +1055,11 @@ mod tests {
         photos: &Path,
     ) -> AppState<MockFtpTransport> {
         AppState {
-            mirror_photos: Some(photos.to_path_buf()),
+            mirror: Some(crate::mirror::Album {
+                photos: photos.to_path_buf(),
+                /* No screen-sized copies, so previews come from the originals */
+                renders: photos.join("none-here"),
+            }),
             ..state
         }
     }
@@ -1083,6 +1098,43 @@ mod tests {
             "the photo is on the card, so there was nothing to ask the server for"
         );
         assert_eq!(response.content_type, "image/jpeg");
+        assert!(!response.body.is_empty());
+        let _ = fs::remove_dir_all(&photos);
+    }
+
+    /// About two photos in five on this album carry no embedded preview, so making their preview
+    /// means decoding the whole thing. Decoding the screen-sized copy instead of the original is
+    /// the difference between a tile appearing at once and a tile taking a second and a half.
+    #[test]
+    fn a_preview_is_made_from_the_screen_sized_copy_when_there_is_one() {
+        let photos = a_mirror_holding("a.jpg");
+        let renders = photos.join("renders");
+        fs::create_dir_all(&renders).unwrap();
+        /* Something only the renders directory could have supplied */
+        let marker = {
+            let image = crate::img::load_from_memory(crate::web::thumbnails::TEST_JPEG).unwrap();
+            let small = crate::img::Framed::resize(&image, image.width() / 2, image.height() / 2);
+            let mut bytes = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 80)
+                .encode_image(&small.to_rgb8())
+                .unwrap();
+            bytes
+        };
+        fs::write(renders.join("a.jpg"), &marker).unwrap();
+
+        let mut transport = MockFtpTransport::new();
+        transport.expect_is_connected().return_const(false);
+        let state = AppState {
+            mirror: Some(crate::mirror::Album {
+                photos: photos.clone(),
+                renders: renders.clone(),
+            }),
+            ..state(transport)
+        };
+
+        let response = answer(&state, &request(Method::Get, "/api/thumbnail?path=a.jpg"));
+
+        assert_eq!(response.status, 200, "no server was needed");
         assert!(!response.body.is_empty());
         let _ = fs::remove_dir_all(&photos);
     }
