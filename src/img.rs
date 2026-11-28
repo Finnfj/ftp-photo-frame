@@ -1,12 +1,16 @@
 pub use image::{DynamicImage, open};
 
-use std::thread::{self, JoinHandle};
+use std::{
+    io::Cursor,
+    thread::{self, JoinHandle},
+};
 
 use anyhow::Result;
 use fast_image_resize::{FilterType as FirFilterType, ResizeAlg, ResizeOptions, Resizer};
 use image::{
-    self, GenericImageView,
+    self, GenericImageView, ImageDecoder, ImageReader,
     imageops::{self, FilterType},
+    metadata::Orientation,
 };
 
 use crate::cli::{Background, Rotation};
@@ -88,8 +92,20 @@ impl Framed for DynamicImage {
     }
 }
 
+/// Decodes a photo the way up its orientation says (the EXIF Orientation tag), so that nothing
+/// after this has to know the tag exists.
+///
+/// The one place orientation is applied. Whatever is made from the pixels returned here is already
+/// upright and must not carry the tag along, or it is turned a second time.
 pub fn load_from_memory(buffer: &[u8]) -> Result<DynamicImage> {
-    Ok(image::load_from_memory(buffer)?)
+    let mut decoder = ImageReader::new(Cursor::new(buffer))
+        .with_guessed_format()?
+        .into_decoder()?;
+    /* A tag that cannot be read says nothing, and the photo is still worth showing */
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    Ok(image)
 }
 
 /// Testable version of [Framed::fit_to_screen_and_add_background]
@@ -673,6 +689,40 @@ mod tests {
             fast.width(),
             fast.height()
         );
+    }
+
+    /// The table is the EXIF specification's, not this code's: for each value, which side of the
+    /// picture the stored rows and columns start at. A photo tagged 3 (the one that first showed
+    /// this up was upside down on the frame) has its first stored row at the bottom.
+    #[test]
+    fn a_photo_is_decoded_the_way_up_its_orientation_says() {
+        use crate::test_helpers::oriented::{self, Corner::*, SENSOR};
+        let (wide, tall) = (SENSOR, (SENSOR.1, SENSOR.0));
+        for (orientation, edges, red) in [
+            (None, wide, TopLeft),
+            (Some(0), wide, TopLeft),
+            (Some(1), wide, TopLeft),
+            (Some(2), wide, TopRight),
+            (Some(3), wide, BottomRight),
+            (Some(4), wide, BottomLeft),
+            (Some(5), tall, TopLeft),
+            (Some(6), tall, TopRight),
+            (Some(7), tall, BottomRight),
+            (Some(8), tall, BottomLeft),
+        ] {
+            let image = load_from_memory(&oriented::jpeg(orientation)).unwrap();
+
+            assert_eq!(
+                image.dimensions(),
+                edges,
+                "orientation {orientation:?} should come out {edges:?}"
+            );
+            assert_eq!(
+                oriented::red_corner(&image),
+                red,
+                "orientation {orientation:?} should put the first stored pixel {red:?}"
+            );
+        }
     }
 
     fn create_test_image((w, h): (u32, u32), pixel: Rgba<u8>) -> DynamicImage {
