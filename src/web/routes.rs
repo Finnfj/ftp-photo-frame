@@ -260,10 +260,8 @@ pub fn handle<T: FtpTransport>(
                 .snapshot()
                 .current_photo
                 .and_then(|photo| photo.file);
-            match file.map(|file| (std::fs::read(&file), file)) {
-                Some((Ok(bytes), file)) => {
-                    Response::new(200, content_type_of(&file.to_string_lossy()), bytes)
-                }
+            match file.map(std::fs::read) {
+                Some(Ok(bytes)) => Response::new(200, content_type_of(&bytes), bytes),
                 _ => Response::error(404, "There is no photo on screen"),
             }
         }
@@ -415,7 +413,7 @@ fn album<T: FtpTransport>(
         (Some(Method::Get), "/api/photo") => {
             let path = raw(url, "path");
             match files.read(&path) {
-                Ok(bytes) => Response::photo(bytes.to_vec(), content_type_of(&path)),
+                Ok(bytes) => Response::photo(bytes.to_vec(), content_type_of(&bytes)),
                 Err(error) => failed(error),
             }
         }
@@ -680,15 +678,15 @@ fn edit_of(turns: Option<&str>, crop: Option<&str>) -> Result<Edit, String> {
     })
 }
 
-/// Which of the two formats a photo is in.
+/// Which of the two formats a photo is in, told from its bytes. Its name can say otherwise: the
+/// screen-sized copy of a PNG keeps the PNG's name and is a JPEG.
 ///
-/// `files` has already refused anything that is not one of them, so the choice is only between
-/// these two and the extension is all it takes.
-fn content_type_of(path: &str) -> &'static str {
-    if path.to_ascii_lowercase().ends_with(".png") {
-        "image/png"
-    } else {
-        "image/jpeg"
+/// `files` has already refused anything that is not one of them, and the frame's own copies are
+/// JPEGs, so the choice is only between these two.
+fn content_type_of(photo: &[u8]) -> &'static str {
+    match image::guess_format(photo) {
+        Ok(image::ImageFormat::Png) => "image/png",
+        _ => "image/jpeg",
     }
 }
 
@@ -1413,21 +1411,22 @@ mod tests {
 
     #[test]
     fn handle_serves_a_png_as_a_png() {
+        let mut png = std::io::Cursor::new(vec![]);
+        image::DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
         let mut transport = MockFtpTransport::new();
         transport.expect_is_connected().return_const(true);
         transport
             .expect_retrieve()
-            .return_once(|_| Ok(Bytes::from_static(b"not really a png")));
+            .return_once(move |_| Ok(Bytes::from(png.into_inner())));
 
         let response = answer(
             &state(transport),
             &request(Method::Get, "/api/photo?path=Holiday%2Fa.PNG"),
         );
 
-        assert_eq!(
-            response.content_type, "image/png",
-            "the extension decides, and it is matched without regard to case"
-        );
+        assert_eq!(response.content_type, "image/png");
     }
 
     #[test]
@@ -1665,6 +1664,23 @@ mod tests {
         assert_eq!(response.status, 200);
         assert_eq!(response.content_type, "image/jpeg");
         assert_eq!(response.body, crate::web::thumbnails::TEST_JPEG);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// The screen-sized copy of a PNG keeps the PNG's name but is a JPEG
+    #[test]
+    fn the_photo_on_screen_is_served_as_what_its_copy_is_rather_than_what_its_name_says() {
+        let directory = a_mirror_holding("screenshot.png");
+        let state = state(MockFtpTransport::new());
+        state.frame.state.set_current_photo(Some(CurrentPhoto {
+            key: "screenshot.png".to_string(),
+            file: Some(directory.join("screenshot.png")),
+        }));
+
+        let response = answer(&state, &request(Method::Get, "/api/frame/photo"));
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_type, "image/jpeg");
         let _ = fs::remove_dir_all(&directory);
     }
 
