@@ -3,7 +3,13 @@
 //! Everything here works on plain values rather than on [tiny_http] types, so that the whole route
 //! table can be exercised without opening a socket.
 
-use std::{io::Read, net::SocketAddr, sync::Arc, thread::sleep, time::Duration};
+use std::{
+    io::Read,
+    net::SocketAddr,
+    sync::Arc,
+    thread::sleep,
+    time::{Duration, Instant},
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::Bytes;
@@ -12,6 +18,7 @@ use subtle::ConstantTimeEq;
 
 use crate::{
     diagnostics::{Diagnostics, Snapshot},
+    frame_state::{Command, Control, DisplayMode, Setting, Snapshot as FrameSnapshot},
     ftp::FtpTransport,
     http::Url,
     standby::Motion,
@@ -149,7 +156,9 @@ pub struct WebConfig {
 /// Everything a request may need
 pub struct AppState<T> {
     pub config: WebConfig,
-    pub files: FtpFiles<T>,
+    /// The FTP server an FTP album is on. [None] for a Synology or Immich album, which offers no
+    /// way to change what is in it and is not browsed from here.
+    pub files: Option<FtpFiles<T>>,
     pub thumbnails: Thumbnails,
     pub diagnostics: Arc<Diagnostics>,
     /// The mirrored album, when there is one. Previews are made from it rather than fetched,
@@ -157,6 +166,8 @@ pub struct AppState<T> {
     /// longer depends on an FTP partial transfer. A preview made from the screen-sized copy
     /// decodes a couple of megapixels instead of twelve.
     pub mirror: Option<crate::mirror::Album>,
+    /// The frame itself, controlled the way Home Assistant controls it
+    pub frame: Control,
 }
 
 impl<T> AppState<T> {
@@ -226,7 +237,121 @@ pub fn handle<T: FtpTransport>(
     match (request.method, url.path()) {
         (Some(Method::Get), "/") => Response::page(INDEX_HTML),
 
-        (Some(Method::Get), "/api/list") => match state.files.list(&raw(&url, "path")) {
+        (Some(Method::Get), "/api/status") => {
+            /* Deliberately reads nothing but values already in memory. A status route that had to
+             * ask the FTP server anything would be stuck in exactly the situation somebody is
+             * loading it to understand. */
+            status(state, state.frame.state.snapshot())
+        }
+
+        (Some(Method::Get), "/api/frame/photo") => {
+            /* The copy the frame scaled for its screen, already the right way up: a couple of
+             * hundred kilobytes read from the card, where the original might be on a server that
+             * is away */
+            let file = state
+                .frame
+                .state
+                .snapshot()
+                .current_photo
+                .and_then(|photo| photo.file);
+            match file.map(|file| (std::fs::read(&file), file)) {
+                Some((Ok(bytes), file)) => {
+                    Response::new(200, content_type_of(&file.to_string_lossy()), bytes)
+                }
+                _ => Response::error(404, "There is no photo on screen"),
+            }
+        }
+
+        (Some(Method::Post), "/api/frame/display-mode") => guarded(request, || {
+            let mode = parameter("mode").unwrap_or_default();
+            command(
+                state,
+                DisplayMode::from_name(&mode).ok_or_else(|| {
+                    format!("There is no display mode {mode:?}: it is Automatic, On or Off")
+                }),
+                Command::SetDisplayMode,
+            )
+        }),
+
+        (Some(Method::Post), "/api/frame/paused") => guarded(request, || {
+            command(
+                state,
+                match parameter("paused").as_deref() {
+                    Some("true") => Ok(true),
+                    Some("false") => Ok(false),
+                    _ => Err("Paused is true or false".to_string()),
+                },
+                Command::SetPaused,
+            )
+        }),
+
+        (Some(Method::Post), "/api/frame/next-photo") => {
+            guarded(request, || command(state, Ok(()), |()| Command::NextPhoto))
+        }
+
+        (Some(Method::Post), "/api/frame/setting") => guarded(request, || {
+            command(
+                state,
+                setting(
+                    state.frame.has_motion_sensor,
+                    &parameter("name").unwrap_or_default(),
+                    &parameter("seconds").unwrap_or_default(),
+                ),
+                |(setting, value)| Command::Set(setting, value),
+            )
+        }),
+
+        (method, path) if ALBUM_ROUTES.contains(&path) => match &state.files {
+            Some(files) => album(state, files, request, method, &url, body),
+            None => Response::error(
+                501,
+                "Only an FTP album can be browsed or changed from the web app",
+            ),
+        },
+
+        /* A known route reached with the wrong verb, which for the mutating ones is what an <img>
+         * pointed at the delete route would look like */
+        (_, "/" | "/api/status" | "/api/frame/photo") => {
+            Response::error(405, "That address does not accept this kind of request")
+        }
+        (
+            _,
+            "/api/frame/display-mode"
+            | "/api/frame/paused"
+            | "/api/frame/next-photo"
+            | "/api/frame/setting",
+        ) => Response::error(405, "That address only accepts POST"),
+        _ => Response::error(404, "No such address"),
+    }
+}
+
+/// The routes that work on the album itself, which only an FTP album has
+const ALBUM_ROUTES: [&str; 7] = [
+    "/api/list",
+    "/api/thumbnail",
+    "/api/photo",
+    "/api/upload",
+    "/api/delete",
+    "/api/mkdir",
+    "/api/rmdir",
+];
+
+/// Answers a request to one of the [ALBUM_ROUTES]
+fn album<T: FtpTransport>(
+    state: &AppState<T>,
+    files: &FtpFiles<T>,
+    request: &Request,
+    method: Option<Method>,
+    url: &Url,
+    body: &mut dyn Read,
+) -> Response {
+    let parameter = |name: &str| {
+        url.query_pairs()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.into_owned())
+    };
+    match (method, url.path()) {
+        (Some(Method::Get), "/api/list") => match files.list(&raw(url, "path")) {
             Ok(listing) => Response::json(
                 200,
                 &json!({
@@ -250,7 +375,7 @@ pub fn handle<T: FtpTransport>(
         },
 
         (Some(Method::Get), "/api/thumbnail") => {
-            let path = raw(&url, "path");
+            let path = raw(url, "path");
             /* From the card when the album is mirrored there, from the server when it is not.
              * Reading the beginning of a local file costs nothing and cannot half-fail, where the
              * same thing over FTP needs a partial transfer -- which on this project's own server
@@ -260,12 +385,12 @@ pub fn handle<T: FtpTransport>(
                 || {
                     state
                         .mirrored_head(&path, PREVIEW_HEAD_BYTES)
-                        .map_or_else(|| state.files.read_head(&path, PREVIEW_HEAD_BYTES), Ok)
+                        .map_or_else(|| files.read_head(&path, PREVIEW_HEAD_BYTES), Ok)
                 },
                 || {
                     state
                         .mirrored_whole(&path)
-                        .map_or_else(|| state.files.read(&path), Ok)
+                        .map_or_else(|| files.read(&path), Ok)
                 },
             ) {
                 Ok(bytes) => Response::thumbnail(bytes.to_vec()),
@@ -273,16 +398,9 @@ pub fn handle<T: FtpTransport>(
             }
         }
 
-        (Some(Method::Get), "/api/status") => {
-            /* Deliberately reads nothing but values already in memory. A status route that had to
-             * ask the FTP server anything would be stuck in exactly the situation somebody is
-             * loading it to understand. */
-            Response::json(200, &status_json(&state.diagnostics.snapshot()))
-        }
-
         (Some(Method::Get), "/api/photo") => {
-            let path = raw(&url, "path");
-            match state.files.read(&path) {
+            let path = raw(url, "path");
+            match files.read(&path) {
                 Ok(bytes) => Response::photo(bytes.to_vec(), content_type_of(&path)),
                 Err(error) => failed(error),
             }
@@ -294,20 +412,15 @@ pub fn handle<T: FtpTransport>(
                  * finished, and a truncated photo would reach the album */
                 return Response::error(411, "The upload must announce its size");
             };
-            match state.files.upload(
-                &raw(&url, "path"),
-                &raw(&url, "name"),
-                announced_length,
-                body,
-            ) {
+            match files.upload(&raw(url, "path"), &raw(url, "name"), announced_length, body) {
                 Ok(name) => Response::json(201, &json!({ "name": name })),
                 Err(error) => failed(error),
             }
         }),
 
         (Some(Method::Post), "/api/delete") => guarded(request, || {
-            let path = raw(&url, "path");
-            match state.files.delete_photo(&path) {
+            let path = raw(url, "path");
+            match files.delete_photo(&path) {
                 Ok(()) => {
                     state.thumbnails.forget(&path);
                     Response::no_content()
@@ -317,18 +430,15 @@ pub fn handle<T: FtpTransport>(
         }),
 
         (Some(Method::Post), "/api/mkdir") => guarded(request, || {
-            match state
-                .files
-                .create_directory(&raw(&url, "path"), &raw(&url, "name"))
-            {
+            match files.create_directory(&raw(url, "path"), &raw(url, "name")) {
                 Ok(name) => Response::json(201, &json!({ "name": name })),
                 Err(error) => failed(error),
             }
         }),
 
         (Some(Method::Post), "/api/rmdir") => guarded(request, || {
-            let path = raw(&url, "path");
-            match state.files.delete_directory(&path) {
+            let path = raw(url, "path");
+            match files.delete_directory(&path) {
                 Ok(()) => {
                     /* The directory was empty, but its photos' previews may still be cached from
                      * before they were deleted, and the name can come back */
@@ -339,23 +449,84 @@ pub fn handle<T: FtpTransport>(
             }
         }),
 
-        /* A known route reached with the wrong verb, which for the mutating ones is what an <img>
-         * pointed at the delete route would look like */
-        (_, "/" | "/api/list" | "/api/thumbnail" | "/api/photo" | "/api/status") => {
+        (_, "/api/list" | "/api/thumbnail" | "/api/photo") => {
             Response::error(405, "That address does not accept this kind of request")
         }
-        (_, "/api/upload" | "/api/delete" | "/api/mkdir" | "/api/rmdir") => {
-            Response::error(405, "That address only accepts POST")
-        }
-        _ => Response::error(404, "No such address"),
+        _ => Response::error(405, "That address only accepts POST"),
     }
+}
+
+/// Hands a command to the slideshow loop, the way MQTT does, and answers with the frame as it was
+/// asked to be: the loop carries the command out within a tenth of a second, after this answer has
+/// gone, and the page's next look confirms it
+fn command<T, V>(
+    state: &AppState<T>,
+    asked: Result<V, String>,
+    into: impl FnOnce(V) -> Command,
+) -> Response {
+    let command = match asked {
+        Ok(value) => into(value),
+        Err(message) => return Response::error(400, &message),
+    };
+    if state.frame.commands.send(command).is_err() {
+        return Response::error(503, "The slideshow is not running");
+    }
+    log::info!("{command:?} from the web app");
+    let mut frame = state.frame.state.snapshot();
+    match command {
+        Command::SetDisplayMode(mode) => frame.display_mode = mode,
+        Command::SetPaused(paused) => frame.paused = paused,
+        Command::Set(setting, value) => frame.settings = frame.settings.with(setting, value),
+        Command::NextPhoto => {}
+    }
+    status(state, frame)
+}
+
+/// A setting the page sent, by its key and in seconds, held to the same ranges as the command line
+/// and Home Assistant
+fn setting(
+    has_motion_sensor: bool,
+    key: &str,
+    seconds: &str,
+) -> Result<(Setting, Duration), String> {
+    let setting = Setting::from_key(key)
+        .filter(|setting| Setting::offered(has_motion_sensor).any(|offered| offered == *setting))
+        .ok_or_else(|| format!("This frame has no setting {key:?}"))?;
+    let range = setting.seconds();
+    let value = setting.seconds_from(seconds).ok_or_else(|| {
+        format!(
+            "{} is a whole number of seconds from {} to {}",
+            key,
+            range.start(),
+            range.end()
+        )
+    })?;
+    Ok((setting, value))
+}
+
+fn status<T>(state: &AppState<T>, frame: FrameSnapshot) -> Response {
+    Response::json(
+        200,
+        &status_json(
+            &state.diagnostics.snapshot(),
+            &frame,
+            state.frame.has_motion_sensor,
+            state.files.is_some(),
+        ),
+    )
 }
 
 /// The status as the page and a soak test both read it.
 ///
 /// Ages rather than timestamps: the question being asked is always "has this been stuck", and an
 /// age answers it without anyone doing arithmetic against a clock that may not even agree.
-fn status_json(snapshot: &Snapshot) -> serde_json::Value {
+fn status_json(
+    snapshot: &Snapshot,
+    frame: &FrameSnapshot,
+    has_motion_sensor: bool,
+    album_can_be_changed: bool,
+) -> serde_json::Value {
+    let last_photo_shown_ago = snapshot.last_photo_shown.as_ref().map(|event| event.ago);
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "features": {
@@ -387,14 +558,34 @@ fn status_json(snapshot: &Snapshot) -> serde_json::Value {
         })),
         /* Whether anybody is there and what the display is doing, so that standby and a paused
          * slideshow can be told from a stall here as well as in Home Assistant */
-        "motion": snapshot.frame.as_ref().and_then(|frame| frame.motion).map(|motion| match motion {
+        "motion": frame.motion.map(|motion| match motion {
             Motion::Detected => "detected",
             Motion::Clear { .. } => "clear",
             Motion::Unreadable => "unreadable",
         }),
-        "display_on": snapshot.frame.as_ref().map(|frame| frame.display_on),
-        "display_mode": snapshot.frame.as_ref().map(|frame| frame.display_mode.name()),
-        "paused": snapshot.frame.as_ref().map(|frame| frame.paused),
+        "display_on": frame.display_on,
+        "display_mode": frame.display_mode.name(),
+        "paused": frame.paused,
+        "stalled": frame.is_stalled(Instant::now(), last_photo_shown_ago),
+        /* What the page may change, with the ranges it may change them in. The motion sensor's
+         * settings only with a motion sensor, as in Home Assistant. */
+        "settings": Setting::offered(has_motion_sensor)
+            .map(|setting| {
+                let range = setting.seconds();
+                (setting.key().to_string(), json!({
+                    "seconds": frame.settings.get(setting).as_secs(),
+                    "min": range.start(),
+                    "max": range.end(),
+                }))
+            })
+            .collect::<serde_json::Map<_, _>>(),
+        /* The file name and the whole key, as Home Assistant has them. A Synology or Immich key is
+         * an ID, which is then both. */
+        "current_photo": frame.current_photo.as_ref().map(|photo| json!({
+            "name": photo.key.rsplit('/').next().unwrap_or(&photo.key),
+            "path": photo.key,
+        })),
+        "album_can_be_changed": album_can_be_changed,
     })
 }
 
@@ -544,6 +735,9 @@ mod tests {
     use mockall::predicate::eq;
 
     use crate::{
+        frame_state::{
+            Command, Commands, Control, CurrentPhoto, DisplayMode, FrameState, Setting, Settings,
+        },
         ftp::{Credentials, DirEntry, FtpAddress, FtpSession, MockFtpTransport},
         web::Refresh,
     };
@@ -560,10 +754,40 @@ mod tests {
         }
     }
 
+    const SETTINGS: Settings = Settings {
+        motion_hold: Duration::ZERO,
+        standby_timeout: Duration::from_secs(300),
+        photo_change_interval: Duration::from_secs(30),
+    };
+
+    /// The frame the way `src/lib.rs` hands it over, and the slideshow loop's end of its commands
+    fn frame(has_motion_sensor: bool) -> (Control, std::sync::mpsc::Receiver<Command>) {
+        let commands = Commands::new();
+        let control = Control {
+            state: Arc::new(FrameState::new(SETTINGS)),
+            commands: commands.sender(),
+            has_motion_sensor,
+        };
+        (control, commands.into_receiver())
+    }
+
+    /// An FTP album on a frame without a motion sensor. The commands sent go nowhere; a test that
+    /// looks at them uses [with_frame].
     fn state(transport: MockFtpTransport) -> AppState<MockFtpTransport> {
-        AppState {
+        with_frame(transport, false).0
+    }
+
+    fn with_frame(
+        transport: MockFtpTransport,
+        has_motion_sensor: bool,
+    ) -> (
+        AppState<MockFtpTransport>,
+        std::sync::mpsc::Receiver<Command>,
+    ) {
+        let (control, commands) = frame(has_motion_sensor);
+        let state = AppState {
             config: config(),
-            files: FtpFiles::new(
+            files: Some(FtpFiles::new(
                 FtpSession {
                     address: FtpAddress {
                         host: "fake.ftp.addr".to_string(),
@@ -578,10 +802,20 @@ mod tests {
                 },
                 transport,
                 Refresh::default(),
-            ),
+            )),
             thumbnails: Thumbnails::new(1024 * 1024),
             diagnostics: Arc::new(Diagnostics::new()),
             mirror: None,
+            frame: control,
+        };
+        (state, commands)
+    }
+
+    /// A Synology or Immich album, which the web app can only show the frame of
+    fn without_an_ftp_album() -> AppState<MockFtpTransport> {
+        AppState {
+            files: None,
+            ..state(MockFtpTransport::new())
         }
     }
 
@@ -679,6 +913,10 @@ mod tests {
             "/api/delete?path=a.jpg",
             "/api/mkdir?path=&name=a",
             "/api/rmdir?path=a",
+            "/api/frame/display-mode?mode=Off",
+            "/api/frame/paused?paused=true",
+            "/api/frame/next-photo",
+            "/api/frame/setting?name=interval&seconds=60",
         ] {
             let mut forged = request(Method::Post, target);
             forged.custom_header = None;
@@ -687,10 +925,12 @@ mod tests {
             transport.expect_store().never();
             transport.expect_create_directory().never();
             transport.expect_delete_directory().never();
+            let (state, commands) = with_frame(transport, true);
 
-            let response = answer(&state(transport), &forged);
+            let response = answer(&state, &forged);
 
             assert_eq!(response.status, 403, "route was {target}");
+            assert_eq!(commands.try_recv().ok(), None, "route was {target}");
         }
     }
 
@@ -1040,18 +1280,12 @@ mod tests {
 
     #[test]
     fn handle_serves_motion_and_what_the_display_is_doing() {
-        use crate::frame_state::{DisplayMode, FrameState, Settings};
         let state = state(MockFtpTransport::new());
-        let frame_state = Arc::new(FrameState::new(Settings {
-            motion_hold: Duration::ZERO,
-            standby_timeout: Duration::from_secs(300),
-            photo_change_interval: Duration::from_secs(30),
-        }));
+        let frame_state = &state.frame.state;
         frame_state.set_motion(Motion::Detected);
         frame_state.set_display_mode(DisplayMode::Off);
         frame_state.set_display_on(false);
         frame_state.set_paused(true);
-        state.diagnostics.watch_frame(frame_state);
 
         let body = body(&answer(&state, &request(Method::Get, "/api/status")));
 
@@ -1130,6 +1364,271 @@ mod tests {
                 .iter()
                 .any(|(name, value)| *name == "Cache-Control" && value.contains("max-age"))
         );
+    }
+
+    /* Controlling the frame, the way Home Assistant does */
+
+    fn command_sent(has_motion_sensor: bool, target: &str) -> (Response, Option<Command>) {
+        let (state, commands) = with_frame(MockFtpTransport::new(), has_motion_sensor);
+        let response = answer(&state, &request(Method::Post, target));
+        (response, commands.try_recv().ok())
+    }
+
+    #[test]
+    fn the_display_mode_is_set_through_the_slideshow_loop() {
+        let (response, sent) = command_sent(false, "/api/frame/display-mode?mode=Off");
+
+        assert_eq!(response.status, 200);
+        assert_eq!(sent, Some(Command::SetDisplayMode(DisplayMode::Off)));
+    }
+
+    /// The loop carries a command out within a tenth of a second, which is after the answer has
+    /// gone; the page shows what was asked for at once and its next look confirms it
+    #[test]
+    fn a_command_is_answered_with_the_frame_as_it_was_asked_to_be() {
+        let (response, _) = command_sent(false, "/api/frame/display-mode?mode=On");
+        assert_eq!(body(&response)["display_mode"], "On");
+
+        let (response, _) = command_sent(false, "/api/frame/paused?paused=true");
+        assert_eq!(body(&response)["paused"], true);
+
+        let (response, _) = command_sent(false, "/api/frame/setting?name=interval&seconds=60");
+        assert_eq!(body(&response)["settings"]["interval"]["seconds"], 60);
+    }
+
+    #[test]
+    fn an_unknown_display_mode_is_refused() {
+        let (response, sent) = command_sent(false, "/api/frame/display-mode?mode=Sideways");
+
+        assert_eq!(response.status, 400);
+        assert_eq!(sent, None);
+    }
+
+    #[test]
+    fn the_slideshow_is_paused_and_resumed() {
+        assert_eq!(
+            command_sent(false, "/api/frame/paused?paused=true").1,
+            Some(Command::SetPaused(true))
+        );
+        assert_eq!(
+            command_sent(false, "/api/frame/paused?paused=false").1,
+            Some(Command::SetPaused(false))
+        );
+        assert_eq!(
+            command_sent(false, "/api/frame/paused?paused=maybe")
+                .0
+                .status,
+            400
+        );
+    }
+
+    #[test]
+    fn the_next_photo_is_asked_for() {
+        let (response, sent) = command_sent(false, "/api/frame/next-photo");
+
+        assert_eq!(response.status, 200);
+        assert_eq!(sent, Some(Command::NextPhoto));
+    }
+
+    #[test]
+    fn a_setting_is_changed_in_seconds() {
+        let (response, sent) = command_sent(false, "/api/frame/setting?name=interval&seconds=60");
+
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            sent,
+            Some(Command::Set(
+                Setting::PhotoChangeInterval,
+                Duration::from_secs(60)
+            ))
+        );
+    }
+
+    /// The same ranges as the command line and Home Assistant, so that none of them can set what
+    /// another would refuse
+    #[test]
+    fn a_setting_out_of_its_range_is_refused() {
+        for target in [
+            "/api/frame/setting?name=interval&seconds=4",
+            "/api/frame/setting?name=interval&seconds=3601",
+            "/api/frame/setting?name=interval&seconds=1.5",
+            "/api/frame/setting?name=interval",
+            "/api/frame/setting?name=motion_hold&seconds=601",
+            "/api/frame/setting?name=brightness&seconds=60",
+        ] {
+            let (response, sent) = command_sent(true, target);
+
+            assert_eq!(response.status, 400, "{target}");
+            assert!(body(&response)["error"].is_string(), "{target}");
+            assert_eq!(sent, None, "{target}");
+        }
+    }
+
+    /// As in Home Assistant: the motion settings mean nothing without a sensor
+    #[test]
+    fn the_motion_settings_are_only_offered_with_a_motion_sensor() {
+        let (response, sent) =
+            command_sent(false, "/api/frame/setting?name=standby_timeout&seconds=60");
+        assert_eq!(response.status, 400);
+        assert_eq!(sent, None);
+
+        let (response, sent) =
+            command_sent(true, "/api/frame/setting?name=standby_timeout&seconds=60");
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            sent,
+            Some(Command::Set(
+                Setting::StandbyTimeout,
+                Duration::from_secs(60)
+            ))
+        );
+        let settings = &body(&response)["settings"];
+        assert_eq!(settings["standby_timeout"]["seconds"], 60);
+        assert_eq!(settings["motion_hold"]["seconds"], 0);
+    }
+
+    #[test]
+    fn the_status_offers_each_setting_with_its_range() {
+        let body = body(&answer(
+            &state(MockFtpTransport::new()),
+            &request(Method::Get, "/api/status"),
+        ));
+
+        assert_eq!(
+            body["settings"],
+            json!({ "interval": { "seconds": 30, "min": 5, "max": 3600 } })
+        );
+    }
+
+    #[test]
+    fn a_get_on_a_command_is_not_allowed() {
+        let (state, commands) = with_frame(MockFtpTransport::new(), false);
+
+        let response = answer(&state, &request(Method::Get, "/api/frame/next-photo"));
+
+        assert_eq!(response.status, 405);
+        assert_eq!(commands.try_recv().ok(), None);
+    }
+
+    /// What Home Assistant, the motion sensor or the slideshow changed shows up on the next look
+    #[test]
+    fn the_status_reflects_a_change_to_the_frame() {
+        let state = state(MockFtpTransport::new());
+        let before = body(&answer(&state, &request(Method::Get, "/api/status")));
+        assert_eq!(before["paused"], false);
+        assert_eq!(before["current_photo"], serde_json::Value::Null);
+
+        state.frame.state.set_paused(true);
+        state
+            .frame
+            .state
+            .set(Setting::PhotoChangeInterval, Duration::from_secs(90));
+        state.frame.state.set_current_photo(Some(CurrentPhoto {
+            key: "summer/beach.jpg".to_string(),
+            file: None,
+        }));
+        let after = body(&answer(&state, &request(Method::Get, "/api/status")));
+
+        assert_eq!(after["paused"], true);
+        assert_eq!(after["settings"]["interval"]["seconds"], 90);
+        assert_eq!(
+            after["current_photo"],
+            json!({ "name": "beach.jpg", "path": "summer/beach.jpg" })
+        );
+    }
+
+    #[test]
+    fn the_status_says_whether_the_frame_has_stalled() {
+        let body = body(&answer(
+            &state(MockFtpTransport::new()),
+            &request(Method::Get, "/api/status"),
+        ));
+
+        assert_eq!(body["stalled"], false);
+    }
+
+    #[test]
+    fn the_photo_on_screen_is_served_from_the_copy_it_was_shown_from() {
+        let directory = a_mirror_holding("shown.jpg");
+        let state = state(MockFtpTransport::new());
+        state.frame.state.set_current_photo(Some(CurrentPhoto {
+            key: "a.jpg".to_string(),
+            file: Some(directory.join("shown.jpg")),
+        }));
+
+        let response = answer(&state, &request(Method::Get, "/api/frame/photo"));
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_type, "image/jpeg");
+        assert_eq!(response.body, crate::web::thumbnails::TEST_JPEG);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn without_a_photo_on_screen_there_is_none_to_serve() {
+        let response = answer(
+            &state(MockFtpTransport::new()),
+            &request(Method::Get, "/api/frame/photo"),
+        );
+
+        assert_eq!(response.status, 404);
+    }
+
+    /* A Synology or Immich album */
+
+    #[test]
+    fn a_frame_without_an_ftp_album_is_still_controlled() {
+        let (state, commands) = with_frame(MockFtpTransport::new(), false);
+        let state = AppState {
+            files: None,
+            ..state
+        };
+
+        let response = answer(&state, &request(Method::Post, "/api/frame/next-photo"));
+
+        assert_eq!(response.status, 200);
+        assert_eq!(commands.try_recv().ok(), Some(Command::NextPhoto));
+    }
+
+    #[test]
+    fn the_status_says_whether_the_album_can_be_changed() {
+        let ftp = body(&answer(
+            &state(MockFtpTransport::new()),
+            &request(Method::Get, "/api/status"),
+        ));
+        let other = body(&answer(
+            &without_an_ftp_album(),
+            &request(Method::Get, "/api/status"),
+        ));
+
+        assert_eq!(ftp["album_can_be_changed"], true);
+        assert_eq!(other["album_can_be_changed"], false);
+    }
+
+    #[test]
+    fn the_album_routes_refuse_without_an_ftp_album() {
+        for (method, target) in [
+            (Method::Get, "/api/list"),
+            (Method::Get, "/api/thumbnail?path=a.jpg"),
+            (Method::Get, "/api/photo?path=a.jpg"),
+            (Method::Post, "/api/upload?path=&name=a.jpg"),
+            (Method::Post, "/api/delete?path=a.jpg"),
+            (Method::Post, "/api/mkdir?path=&name=a"),
+            (Method::Post, "/api/rmdir?path=a"),
+        ] {
+            let mut sent = request(method, target);
+            sent.announced_length = Some(0);
+
+            let response = answer(&without_an_ftp_album(), &sent);
+
+            assert_eq!(response.status, 501, "{target}");
+            assert!(
+                body(&response)["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("FTP")),
+                "{target} has to say why"
+            );
+        }
     }
 
     /* Previews made from the mirrored album */

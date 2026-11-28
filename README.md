@@ -154,12 +154,15 @@ installed in the system's trust store first.
 
 #### Web App
 
-With the FTP backend, the frame can serve a small page on the local
-network for managing the photos from a phone or a laptop: browse the
+The frame can serve a small page on the local network for controlling
+it from a phone or a laptop, with the same controls Home Assistant has.
+With the FTP backend the page also manages the photos: browse the
 folders, look at previews, upload photos into a folder of your choice,
-delete photos, and create or remove folders. It requires a build with
-the `web` feature (see [Option 2: Build From
-Source](#option-2-build-from-source)) and a password:
+delete photos, and create or remove folders. A Synology Photos or Immich
+share link offers no way to change what is in the album, so with those
+the page has the controls only. It requires a build with the `web`
+feature (see [Option 2: Build From Source](#option-2-build-from-source))
+and a password:
 
 ```bash
 SYNO_PHOTO_FRAME_WEB_PASSWORD=<password> \
@@ -174,11 +177,17 @@ the process list; when the frame is started by systemd, an
 `Environment=` line in the unit file is the better place for it. Use
 `--web-bind` to change the address and port.
 
-The page opens on **Frame**, which shows what the frame is doing: whether
-the display is on or in standby, whether the slideshow is playing or
-paused, and what the motion sensor sees. The photos are under **Album**.
-It follows the light or dark setting of the phone or computer it is
-opened on.
+The page opens on **Frame**, which shows the photo on screen and what
+the frame is doing: whether the display is on or in standby, whether the
+slideshow is playing, paused or stalled, and what the motion sensor
+sees. It has the controls Home Assistant has: the display mode
+(Automatic, On or Off), pause, next photo, and the interval -- with a
+motion sensor also the standby timeout and the hold time. A change made
+in Home Assistant or by the motion sensor shows up on the open page
+within three seconds. Without a motion sensor, setting the display mode
+to Off switches the display with `--display-power-command`. The photos
+are under **Album**, for an FTP album. The page follows the light or
+dark setting of the phone or computer it is opened on.
 
 A photo uploaded this way does not wait for `--sync-interval` or for
 the current round through the album to finish. Once the web app has
@@ -194,7 +203,7 @@ and with `--order random` the photos are shuffled again.
 
 ##### Diagnosing a frame that has stopped
 
-The **Status** button on the page shows what each of the frame's threads
+The **Frame** tab shows what each of the frame's threads
 is doing and, more usefully, for how long. A frame that has stopped
 changing photos says so plainly: the photo fetcher sits on one activity
 and its age keeps climbing. The same reading is available as JSON at

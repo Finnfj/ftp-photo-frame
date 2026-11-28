@@ -108,7 +108,8 @@ pub struct Cli {
         value_parser = try_parse_motion_hold)]
     pub motion_hold: Duration,
 
-    /// Command switching the display on and off. Requires --motion-sensor-gpio or --mqtt-broker
+    /// Command switching the display on and off. Requires --motion-sensor-gpio, --mqtt-broker or
+    /// --web-password
     ///
     /// The {state} placeholder is replaced with 1 to switch the display on, and with 0 to switch it
     /// to standby. The command is executed directly rather than through a shell, so anything more
@@ -191,12 +192,14 @@ pub struct Cli {
     #[arg(long, default_value_t = false)]
     pub disable_update_check: bool,
 
-    /// Enable the web app for managing the photos, protected by this password
+    /// Enable the web app for controlling the frame and managing the photos, protected by this
+    /// password
     ///
     /// The frame then serves a page that can be opened from a phone or a laptop on the same
-    /// network to browse, upload and delete photos. Log in with the user name set by --web-user.
-    /// Only the FTP backend supports this, as a Synology or Immich share link offers no way to
-    /// change what is in the album. The connection is not encrypted, so only use it on a network
+    /// network to control the frame as Home Assistant can, and for an FTP album to browse, upload
+    /// and delete photos. Log in with the user name set by --web-user. A Synology or Immich album
+    /// gets the controls only, as its share link offers no way to change what is in the album.
+    /// The connection is not encrypted, so only use it on a network
     /// you trust. Prefer the environment variable: a password given on the command line is visible
     /// to other users of this machine in the process list. Requires a build with the "web" feature
     /// enabled, which the Debian package does not have

@@ -32,7 +32,7 @@ use crate::{
     cli::{Backend, Cli},
     diagnostics::{DISPLAY, Diagnostics, FETCHER},
     env::Env,
-    frame_state::{Command, Commands, CurrentPhoto, DisplayMode, FrameState, Settings},
+    frame_state::{Command, Commands, Control, CurrentPhoto, DisplayMode, FrameState, Settings},
     ftp::SuppaFtpTransport,
     http::{CookieStore, HttpClient},
     img::{DynamicImage, Framed},
@@ -101,10 +101,15 @@ where
     let current_image = show_welcome_screen(cli, sdl)?;
     let diagnostics = Arc::new(Diagnostics::new());
     let frame_state = Arc::new(FrameState::new(Settings::from_cli(cli)));
-    diagnostics.watch_frame(Arc::clone(&frame_state));
+    let has_motion_sensor = standby.has_sensor();
+    /* For the web app, which is started once the backend is known */
+    let control = Control {
+        state: Arc::clone(&frame_state),
+        commands: commands.sender(),
+        has_motion_sensor,
+    };
     let command_sender = commands.sender();
     let commands = commands.into_receiver();
-    let has_motion_sensor = standby.has_sensor();
     let standby = standby.start(&frame_state)?;
     /* Held until the slideshow ends, so that the frame says goodbye to Home Assistant on the way
      * out */
@@ -138,7 +143,7 @@ where
             current_image,
             env,
             standby,
-            frame_state,
+            control,
             commands,
             diagnostics,
         )
@@ -176,7 +181,7 @@ fn select_backend_and_start_slideshow<H, R>(
     current_image: DynamicImage,
     env: &impl Env,
     standby: StandbySwitch,
-    frame_state: Arc<FrameState>,
+    control: Control,
     commands: Receiver<Command>,
     diagnostics: Arc<Diagnostics>,
 ) -> Result<()>
@@ -184,6 +189,7 @@ where
     H: HttpClient + Sync,
     R: Random + Send,
 {
+    let frame_state = Arc::clone(&control.state);
     /* Asked once, here, because the mirror scales photos for this screen and has to know how
      * big it is before any of them arrive. */
     let screen_size = sdl.size();
@@ -193,13 +199,10 @@ where
     } else {
         cli.backend
     };
-    if cli.web_password.is_some() && !matches!(backend, Backend::Ftp) {
-        /* Reported before anything starts rather than ignored, the way an ftps:// link is on a
-         * build without FTPS support */
-        bail!(
-            "--web-password is only supported by the FTP backend: a Synology or Immich share link \
-             gives no way to change what is in the album."
-        )
+    if !matches!(backend, Backend::Ftp) {
+        /* The frame's controls only: a Synology or Immich share link gives no way to change what
+         * is in the album, and nothing the web app does needs to reach the slideshow */
+        start_web_app(cli, None, control.clone(), Arc::clone(&diagnostics))?;
     }
     match backend {
         Backend::Synology => slideshow_loop(
@@ -253,9 +256,12 @@ where
             .with_password(&cli.password);
             let refresh = start_web_app(
                 cli,
-                &api_client,
+                Some(FtpAlbum {
+                    client: &api_client,
+                    mirror: mirror::Album::in_directory(&mirror_directory),
+                }),
+                control,
                 Arc::clone(&diagnostics),
-                Some(mirror::Album::in_directory(&mirror_directory)),
             )?;
             /* The web app keeps talking to the server: it exists to change what is in the album,
              * which the mirror cannot do. Only the slideshow is moved onto the mirror, which hears
@@ -286,40 +292,54 @@ where
     }
 }
 
-/// Starts serving the web app, and hands back the handle the mirror and the slideshow watch for
-/// changes made through it. [None] when no `--web-password` was given, which is what switches the web app off.
+/// An FTP album as the web app is handed it
+/* Read only by the web app, which a build without it does not have */
+#[cfg_attr(not(feature = "web"), allow(dead_code))]
+struct FtpAlbum<'a> {
+    /// The slideshow's client, which the web app takes the parameters of its own session from: an
+    /// FTP session is stateful, and this client is about to be moved into the photo fetching thread
+    client: &'a FtpApiClient<SuppaFtpTransport>,
+    /// The album as mirrored on the card, which the gallery makes its previews from
+    mirror: mirror::Album,
+}
+
+/// Starts serving the web app. For an FTP `album`, hands back the handle the mirror and the
+/// slideshow watch for changes made through it. [None] when no `--web-password` was given, which is
+/// what switches the web app off, and for any other album.
 #[cfg(feature = "web")]
-fn start_web_app<T: crate::ftp::FtpTransport>(
+fn start_web_app(
     cli: &Cli,
-    api_client: &FtpApiClient<T>,
+    album: Option<FtpAlbum<'_>>,
+    control: Control,
     diagnostics: Arc<Diagnostics>,
-    mirror: Option<mirror::Album>,
 ) -> Result<Option<Refresh>> {
     let Some(password) = &cli.web_password else {
         return Ok(None);
     };
     let server = web::bind(cli.web_bind)?;
-    let refresh = Refresh::default();
     let config = web::routes::WebConfig {
         user: cli.web_user.clone(),
         password: password.clone(),
         bind: cli.web_bind,
     };
-    /* Its own session, because an FTP session is stateful and this client is about to be moved
-     * into the photo fetching thread */
+    let album = album.map(|album| web::FtpAlbum {
+        session: album.client.session(),
+        timeout: Duration::from_secs(cli.timeout_seconds.into()),
+        refresh: Refresh::default(),
+        mirror: Some(album.mirror),
+    });
+    let refresh = album.as_ref().map(|album| album.refresh.clone());
     let state = web::state(
         config,
-        api_client.session(),
-        Duration::from_secs(cli.timeout_seconds.into()),
-        refresh.clone(),
+        album,
+        control,
         diagnostics,
         thumbnail_cache_directory(),
-        mirror,
     );
     thread::Builder::new()
         .name("web".to_string())
         .spawn(move || web::serve(server, state))?;
-    Ok(Some(refresh))
+    Ok(refresh)
 }
 
 /// Where rendered previews are kept between runs, or [None] when there is nowhere to put them.
@@ -456,11 +476,11 @@ fn start_mqtt(
 }
 
 #[cfg(not(feature = "web"))]
-fn start_web_app<T>(
+fn start_web_app(
     cli: &Cli,
-    _: &FtpApiClient<T>,
+    _: Option<FtpAlbum<'_>>,
+    _: Control,
     _: Arc<Diagnostics>,
-    _: Option<mirror::Album>,
 ) -> Result<Option<Refresh>> {
     if cli.web_password.is_some() {
         bail!(
@@ -1149,20 +1169,50 @@ mod tests {
         client_stub.checkpoint();
     }
 
-    /// Ignoring the option would leave somebody wondering why the page never appears, so it is
-    /// reported the way an ftps:// link on a build without FTPS support is
+    /// A Synology or Immich album cannot be changed from the web app, but the frame showing it is
+    /// controlled from there like any other
+    #[cfg(feature = "web")]
     #[test]
-    fn when_the_backend_is_not_ftp_then_the_web_password_is_rejected() {
+    fn when_the_backend_is_not_ftp_then_the_web_app_serves_the_frame_alone() {
+        use std::io::{Read, Write};
+
+        let mut client_stub = MockHttpClient::new();
+        /* The login fails, which is what ends the run; the web app is started before it and
+         * keeps serving */
+        client_stub.expect_post().returning(|_, _, _, _| {
+            let mut error_response = test_helpers::new_ok_response();
+            error_response
+                .expect_json::<ApiResponse<Login>>()
+                .return_once(|| {
+                    Ok(ApiResponse {
+                        success: false,
+                        error: Some(Error { code: 42 }),
+                        data: None,
+                    })
+                });
+            Ok(error_response)
+        });
+        MockClock::set_time(START_TIME);
         let mut sdl_stub = MockSdl::new().with_default_expectations();
-        sdl_stub.expect_handle_quit_event().returning(|| Ok(()));
-        let cli_command = "syno-photo-frame http://fake.dsm.addr/aa/sharing/FakeSharingId \
+        sdl_stub
+            .expect_handle_quit_event()
+            .times(..5000)
+            .returning(|| Ok(()));
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("an ephemeral port")
+            .port();
+        let cli_command = format!(
+            "syno-photo-frame http://fake.dsm.addr/aa/sharing/FakeSharingId \
              --disable-update-check \
              --splash assets/test_loading.jpeg \
-             --web-password hunter2hunter2";
+             --web-password hunter2hunter2 \
+             --web-bind 127.0.0.1:{port}"
+        );
 
         let result = run(
-            &Cli::parse_from(with_own_mirror(cli_command).split_whitespace()),
-            (&MockHttpClient::new(), &Jar::default()),
+            &Cli::parse_from(with_own_mirror(&cli_command).split_whitespace()),
+            (&client_stub, &Jar::default()),
             &mut sdl_stub,
             FakeRandom::default(),
             "1.2.3",
@@ -1170,11 +1220,29 @@ mod tests {
             Standby::disabled(),
             Commands::new(),
         );
-
-        let error = result.expect_err("the option has no meaning for a Synology album");
         assert!(
-            error.to_string().contains("--web-password"),
-            "the message has to name the option, was {error}"
+            result.as_ref().is_err_and(|error| error.is::<LoginError>()),
+            "the run ends on the failed login, not on --web-password: {result:?}"
+        );
+
+        let mut stream =
+            std::net::TcpStream::connect(("127.0.0.1", port)).expect("the web app is listening");
+        {
+            use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+            write!(
+                stream,
+                "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                 Authorization: Basic {}\r\nConnection: close\r\n\r\n",
+                BASE64.encode("frame:hunter2hunter2")
+            )
+            .unwrap();
+        }
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200"), "was {answer}");
+        assert!(
+            answer.contains(r#""album_can_be_changed":false"#),
+            "was {answer}"
         );
     }
 

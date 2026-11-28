@@ -22,9 +22,6 @@ use crate::{
 /// airtime on the frame's Wi-Fi.
 pub const DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(60);
 
-/// A photo older than this many intervals while the display is on is a stall
-const STALL_INTERVALS: u32 = 3;
-
 const ONLINE: &str = "online";
 const OFFLINE: &str = "offline";
 const ON: &str = "ON";
@@ -122,11 +119,12 @@ const LONGEST_STATE: usize = 255;
 
 /// A setting's name in topics and in Home Assistant
 const fn setting_control(setting: Setting) -> (&'static str, &'static str) {
-    match setting {
-        Setting::MotionHold => ("motion_hold", "Hold time"),
-        Setting::StandbyTimeout => ("standby_timeout", "Standby timeout"),
-        Setting::PhotoChangeInterval => ("interval", "Interval"),
-    }
+    let name = match setting {
+        Setting::MotionHold => "Hold time",
+        Setting::StandbyTimeout => "Standby timeout",
+        Setting::PhotoChangeInterval => "Interval",
+    };
+    (setting.key(), name)
 }
 
 /// What was last sent, so that states are only published when they change
@@ -153,10 +151,6 @@ pub struct Publisher {
     published: Published,
     /// The settings the frame was started with
     command_line: frame_state::Settings,
-    /// Since when the slideshow has been running, i.e. the display on and not paused, which a
-    /// stall is measured against as well: a frame waking from standby or resuming from a pause has
-    /// an old photo on screen for a moment, and that is not a stall
-    watching_since: Option<Instant>,
     next_diagnostics: Instant,
     /// When to send discovery and every state again, after Home Assistant came back online
     republish_at: Option<Instant>,
@@ -186,7 +180,6 @@ impl Publisher {
             publish_photo,
             published: Published::default(),
             command_line,
-            watching_since: None,
             next_diagnostics: Instant::now(),
             republish_at: None,
         }
@@ -217,7 +210,7 @@ impl Publisher {
             .settings_offered()
             .find(|setting| setting_control(*setting).0 == control)
         {
-            let Some(value) = seconds(payload, setting) else {
+            let Some(value) = setting.seconds_from(payload) else {
                 log::warn!("Ignoring {payload:?} for {control}: not a whole number in range");
                 return None;
             };
@@ -260,10 +253,8 @@ impl Publisher {
     }
 
     /// The settings Home Assistant may change. The motion sensor's only with a motion sensor.
-    fn settings_offered(&self) -> impl Iterator<Item = Setting> + '_ {
-        Setting::ALL
-            .into_iter()
-            .filter(|setting| self.has_motion_sensor || *setting == Setting::PhotoChangeInterval)
+    fn settings_offered(&self) -> impl Iterator<Item = Setting> + use<> {
+        Setting::offered(self.has_motion_sensor)
     }
 
     /// The message the broker publishes when the frame drops off without saying goodbye
@@ -329,11 +320,6 @@ impl Publisher {
             }
         }
 
-        if frame.display_on && !frame.paused {
-            self.watching_since.get_or_insert(now);
-        } else {
-            self.watching_since = None;
-        }
         if self.published.display_on != Some(frame.display_on) {
             self.published.display_on = Some(frame.display_on);
             messages.push(Message::retained(
@@ -389,7 +375,14 @@ impl Publisher {
             }
         }
 
-        let stalled = self.is_stalled(now, reading);
+        let stalled = frame.is_stalled(
+            now,
+            reading
+                .diagnostics
+                .last_photo_shown
+                .as_ref()
+                .map(|event| event.ago),
+        );
         if self.published.stalled != Some(stalled) {
             self.published.stalled = Some(stalled);
             messages.push(Message::retained(&self.topics.stalled, on_off(stalled)));
@@ -408,20 +401,6 @@ impl Publisher {
     /// Said before a clean disconnect, which deletes the last will at the broker
     pub fn on_stopping(&self) -> Message {
         Message::retained(&self.topics.availability, OFFLINE)
-    }
-
-    /// The frame has stopped changing photos without anybody asking it to. Not while the display
-    /// is off or the slideshow paused, and not before the first photo, which on a fresh album can
-    /// take minutes.
-    fn is_stalled(&self, now: Instant, reading: &Reading) -> bool {
-        let limit = reading.frame.settings.photo_change_interval * STALL_INTERVALS;
-        let Some(last_photo) = &reading.diagnostics.last_photo_shown else {
-            return false;
-        };
-        let Some(watching_since) = self.watching_since else {
-            return false;
-        };
-        last_photo.ago > limit && now.saturating_duration_since(watching_since) > limit
     }
 
     fn discovery_payload(&self) -> Value {
@@ -615,20 +594,6 @@ fn current_photo_payload(photo: Option<&frame_state::CurrentPhoto>) -> Value {
     })
 }
 
-/// A setting from Home Assistant: a whole number of seconds in the setting's range. Home Assistant
-/// may send "60.0" for 60.
-fn seconds(payload: &str, setting: Setting) -> Option<Duration> {
-    let value: f64 = payload.parse().ok()?;
-    if !value.is_finite() || value.fract() != 0.0 || value < 0.0 {
-        return None;
-    }
-    let seconds = value as u64;
-    setting
-        .seconds()
-        .contains(&seconds)
-        .then(|| Duration::from_secs(seconds))
-}
-
 fn on_off(on: bool) -> &'static str {
     if on { ON } else { OFF }
 }
@@ -682,12 +647,8 @@ mod tests {
             paused: false,
             settings: SETTINGS,
             current_photo: None,
+            running_since: display_on.then(Instant::now),
         }
-    }
-
-    fn paused(mut frame: frame_state::Snapshot) -> frame_state::Snapshot {
-        frame.paused = true;
-        frame
     }
 
     fn diagnostics(last_photo_ago: Option<Duration>) -> diagnostics::Snapshot {
@@ -702,7 +663,6 @@ mod tests {
             album_photos: None,
             waiting_for_a_photo: false,
             mirror: None,
-            frame: None,
         }
     }
 
@@ -1042,42 +1002,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn waking_from_standby_with_an_old_photo_on_screen_is_not_a_stall() {
-        let mut publisher = publisher(true);
-        let start = Instant::now();
-        connect(
-            &mut publisher,
-            start,
-            &frame(clear(), false),
-            &diagnostics(None),
-        );
-        let woke_at = start + INTERVAL * 100;
-        let on = frame(Some(Motion::Detected), true);
-
-        assert!(!stalled_after(
-            &mut publisher,
-            woke_at,
-            &on,
-            Some(INTERVAL * 100)
-        ));
-        assert!(
-            !stalled_after(
-                &mut publisher,
-                woke_at + INTERVAL * 3,
-                &on,
-                Some(INTERVAL * 103)
-            ),
-            "not until the display has been on for as long as a stall takes"
-        );
-        assert!(stalled_after(
-            &mut publisher,
-            woke_at + INTERVAL * 3 + Duration::from_secs(1),
-            &on,
-            Some(INTERVAL * 103 + Duration::from_secs(1))
-        ));
-    }
-
     /* Diagnostics */
 
     #[test]
@@ -1337,48 +1261,6 @@ mod tests {
 
         assert_eq!(command(&mut publisher, "motion_hold", "30"), None);
         assert_eq!(command(&mut publisher, "standby_timeout", "60"), None);
-    }
-
-    #[test]
-    fn there_is_no_stall_while_paused() {
-        let mut publisher = publisher(true);
-        let start = Instant::now();
-        let on = paused(frame(clear(), true));
-        connect(&mut publisher, start, &on, &diagnostics(None));
-
-        assert!(!stalled_after(
-            &mut publisher,
-            start + INTERVAL * 100,
-            &on,
-            Some(INTERVAL * 100)
-        ));
-    }
-
-    #[test]
-    fn resuming_with_an_old_photo_on_screen_is_not_a_stall() {
-        let mut publisher = publisher(true);
-        let start = Instant::now();
-        connect(
-            &mut publisher,
-            start,
-            &paused(frame(clear(), true)),
-            &diagnostics(None),
-        );
-        let resumed_at = start + INTERVAL * 100;
-        let on = frame(clear(), true);
-
-        assert!(!stalled_after(
-            &mut publisher,
-            resumed_at,
-            &on,
-            Some(INTERVAL * 100)
-        ));
-        assert!(stalled_after(
-            &mut publisher,
-            resumed_at + INTERVAL * 3 + Duration::from_secs(1),
-            &on,
-            Some(INTERVAL * 103 + Duration::from_secs(1))
-        ));
     }
 
     /* The photo on screen */

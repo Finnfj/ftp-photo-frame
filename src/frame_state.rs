@@ -11,13 +11,16 @@ use std::{
     ops::RangeInclusive,
     path::PathBuf,
     sync::{
-        Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
         mpsc::{self, Receiver, Sender},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{cli::Cli, standby::Motion};
+
+/// A photo older than this many intervals while the slideshow runs is a stall
+const STALL_INTERVALS: u32 = 3;
 
 /// The settings that decide the frame's timing
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -79,6 +82,39 @@ impl Setting {
             Setting::MotionHold => 0..=600,
             Setting::StandbyTimeout | Setting::PhotoChangeInterval => 5..=3600,
         }
+    }
+
+    /// Its name wherever a remote control names it: in MQTT topics and in the web app
+    pub const fn key(self) -> &'static str {
+        match self {
+            Setting::MotionHold => "motion_hold",
+            Setting::StandbyTimeout => "standby_timeout",
+            Setting::PhotoChangeInterval => "interval",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|setting| setting.key() == key)
+    }
+
+    /// The settings a remote control may change: the motion sensor's only with a motion sensor
+    pub fn offered(has_motion_sensor: bool) -> impl Iterator<Item = Setting> {
+        Self::ALL
+            .into_iter()
+            .filter(move |setting| has_motion_sensor || *setting == Setting::PhotoChangeInterval)
+    }
+
+    /// A value a remote control sent: a whole number of seconds in [Self::seconds]. Home Assistant
+    /// may send "60.0" for 60.
+    pub fn seconds_from(self, given: &str) -> Option<Duration> {
+        let value: f64 = given.trim().parse().ok()?;
+        if !value.is_finite() || value.fract() != 0.0 || value < 0.0 {
+            return None;
+        }
+        let seconds = value as u64;
+        self.seconds()
+            .contains(&seconds)
+            .then(|| Duration::from_secs(seconds))
     }
 
     /// The command line option that sets it
@@ -161,6 +197,15 @@ impl Commands {
     }
 }
 
+/// What a remote control other than MQTT is handed to control the frame and to see what it is
+/// doing
+#[derive(Clone, Debug)]
+pub struct Control {
+    pub state: Arc<FrameState>,
+    pub commands: Sender<Command>,
+    pub has_motion_sensor: bool,
+}
+
 /// The photo on screen
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CurrentPhoto {
@@ -183,6 +228,25 @@ pub struct Snapshot {
     pub settings: Settings,
     /// [None] before the first photo, and while an error screen is shown
     pub current_photo: Option<CurrentPhoto>,
+    /// Since when the slideshow has been running, i.e. the display on and not paused. [None] while
+    /// it is not. A stall is measured against this as well as against the photo's age: a frame
+    /// waking from standby or resuming from a pause has an old photo on screen for a moment, and
+    /// that is not a stall.
+    pub running_since: Option<Instant>,
+}
+
+impl Snapshot {
+    /// The frame has stopped changing photos without anybody asking it to. Not while the display
+    /// is off or the slideshow paused, and not before the first photo, which on a fresh album can
+    /// take minutes. `last_photo_ago` is how long ago a photo was last shown.
+    pub fn is_stalled(&self, now: Instant, last_photo_ago: Option<Duration>) -> bool {
+        let limit = self.settings.photo_change_interval * STALL_INTERVALS;
+        let (Some(last_photo_ago), Some(running_since)) = (last_photo_ago, self.running_since)
+        else {
+            return false;
+        };
+        last_photo_ago > limit && now.saturating_duration_since(running_since) > limit
+    }
 }
 
 #[derive(Debug)]
@@ -200,6 +264,7 @@ impl FrameState {
                 paused: false,
                 settings,
                 current_photo: None,
+                running_since: Some(Instant::now()),
             }),
         }
     }
@@ -217,7 +282,9 @@ impl FrameState {
     }
 
     pub fn set_display_on(&self, display_on: bool) {
-        self.lock().display_on = display_on;
+        let mut state = self.lock();
+        state.display_on = display_on;
+        Self::note_running(&mut state);
     }
 
     pub fn set_display_mode(&self, display_mode: DisplayMode) {
@@ -225,12 +292,23 @@ impl FrameState {
     }
 
     pub fn set_paused(&self, paused: bool) {
-        self.lock().paused = paused;
+        let mut state = self.lock();
+        state.paused = paused;
+        Self::note_running(&mut state);
     }
 
     pub fn set(&self, setting: Setting, value: Duration) {
         let mut state = self.lock();
         state.settings = state.settings.with(setting, value);
+    }
+
+    /// Keeps [Snapshot::running_since] where it was while the slideshow goes on running
+    fn note_running(state: &mut Snapshot) {
+        if state.display_on && !state.paused {
+            state.running_since.get_or_insert_with(Instant::now);
+        } else {
+            state.running_since = None;
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Snapshot> {
@@ -282,6 +360,141 @@ mod tests {
             assert_eq!(DisplayMode::from_name(mode.name()), Some(mode));
         }
         assert_eq!(DisplayMode::from_name("automatic"), None);
+    }
+
+    /* The slideshow running, and a stall */
+
+    #[test]
+    fn the_slideshow_runs_from_the_start() {
+        assert!(FrameState::new(SETTINGS).snapshot().running_since.is_some());
+    }
+
+    #[test]
+    fn the_slideshow_stops_running_while_the_display_is_off_or_paused() {
+        let frame_state = FrameState::new(SETTINGS);
+
+        frame_state.set_display_on(false);
+        assert_eq!(frame_state.snapshot().running_since, None);
+
+        frame_state.set_display_on(true);
+        frame_state.set_paused(true);
+        assert_eq!(frame_state.snapshot().running_since, None);
+    }
+
+    #[test]
+    fn the_slideshow_runs_afresh_once_it_resumes_and_not_before() {
+        let frame_state = FrameState::new(SETTINGS);
+        let started = frame_state.snapshot().running_since.unwrap();
+        frame_state.set_paused(true);
+        std::thread::sleep(Duration::from_millis(2));
+
+        frame_state.set_paused(false);
+        let resumed = frame_state.snapshot().running_since.unwrap();
+        frame_state.set_display_on(true);
+
+        assert!(
+            resumed > started,
+            "it has been running only since it resumed"
+        );
+        assert_eq!(
+            frame_state.snapshot().running_since,
+            Some(resumed),
+            "the display being said to be on again is not a new start"
+        );
+    }
+
+    const INTERVAL: Duration = SETTINGS.photo_change_interval;
+
+    fn running_since(at: Instant) -> Snapshot {
+        Snapshot {
+            running_since: Some(at),
+            ..FrameState::new(SETTINGS).snapshot()
+        }
+    }
+
+    #[test]
+    fn a_photo_older_than_three_intervals_while_the_slideshow_runs_is_a_stall() {
+        let start = Instant::now();
+        let later = start + INTERVAL * 4;
+        let frame = running_since(start);
+
+        assert!(!frame.is_stalled(later, Some(INTERVAL * 3)));
+        assert!(frame.is_stalled(later, Some(INTERVAL * 3 + Duration::from_secs(1))));
+    }
+
+    #[test]
+    fn there_is_no_stall_before_the_first_photo() {
+        let start = Instant::now();
+
+        assert!(!running_since(start).is_stalled(start + INTERVAL * 100, None));
+    }
+
+    #[test]
+    fn there_is_no_stall_while_the_slideshow_is_not_running() {
+        /* The display off, or the slideshow paused */
+        let frame = Snapshot {
+            running_since: None,
+            ..FrameState::new(SETTINGS).snapshot()
+        };
+
+        assert!(!frame.is_stalled(Instant::now(), Some(INTERVAL * 100)));
+    }
+
+    /// Waking from standby or resuming from a pause leaves an old photo on screen for a moment
+    #[test]
+    fn an_old_photo_is_no_stall_until_the_slideshow_has_run_for_as_long_as_a_stall_takes() {
+        let resumed = Instant::now();
+        let frame = running_since(resumed);
+
+        assert!(!frame.is_stalled(resumed, Some(INTERVAL * 100)));
+        assert!(!frame.is_stalled(resumed + INTERVAL * 3, Some(INTERVAL * 103)));
+        assert!(frame.is_stalled(
+            resumed + INTERVAL * 3 + Duration::from_secs(1),
+            Some(INTERVAL * 103 + Duration::from_secs(1))
+        ));
+    }
+
+    /* Settings as a remote control sends them */
+
+    #[test]
+    fn a_setting_is_taken_in_whole_seconds_within_its_range() {
+        assert_eq!(
+            Setting::PhotoChangeInterval.seconds_from("60"),
+            Some(Duration::from_secs(60))
+        );
+        /* What Home Assistant sends for a number */
+        assert_eq!(
+            Setting::PhotoChangeInterval.seconds_from("60.0"),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(Setting::MotionHold.seconds_from("0"), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_setting_outside_its_range_or_not_a_whole_number_is_refused() {
+        for (setting, given) in [
+            (Setting::PhotoChangeInterval, "4"),
+            (Setting::PhotoChangeInterval, "3601"),
+            (Setting::StandbyTimeout, "-5"),
+            (Setting::MotionHold, "601"),
+            (Setting::MotionHold, "1.5"),
+            (Setting::MotionHold, "NaN"),
+            (Setting::MotionHold, ""),
+        ] {
+            assert_eq!(setting.seconds_from(given), None, "{setting:?} {given:?}");
+        }
+    }
+
+    #[test]
+    fn settings_are_found_by_their_keys() {
+        for setting in Setting::ALL {
+            assert_eq!(Setting::from_key(setting.key()), Some(setting));
+        }
+        assert_eq!(
+            Setting::from_key("interval"),
+            Some(Setting::PhotoChangeInterval)
+        );
+        assert_eq!(Setting::from_key("brightness"), None);
     }
 
     #[test]

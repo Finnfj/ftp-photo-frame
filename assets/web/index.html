@@ -9,9 +9,10 @@
   which is what tells this server the request came from here rather than from another site the
   browser happened to have open.
 
-  The page has two tabs. Frame is what the frame is doing, and where its controls go; Album is the
-  photos on the FTP server. Each is a <section role="tabpanel">, and everything a tab needs lives
-  under its heading in the style, the markup and the script below.
+  The page has two tabs. Frame is what the frame is doing, with the controls Home Assistant has;
+  Album is the photos on the FTP server, and is only there for an FTP album. Each is a
+  <section role="tabpanel">, and everything a tab needs lives under its heading in the style, the
+  markup and the script below.
 -->
 <html lang="en">
 <meta charset="utf-8">
@@ -182,6 +183,70 @@
   .fact .value { display: block; font-size: 1.15rem; font-weight: 600; }
   .fact .detail { display: block; font-size: .8rem; color: var(--muted); overflow-wrap: anywhere; }
   .fact.stuck .value { color: var(--danger); }
+
+  /* The photo on screen, as the frame scaled it */
+  .current { margin: 0 0 1rem; }
+  .current img {
+    display: block;
+    width: 100%;
+    max-height: 45vh;
+    object-fit: contain;
+    border-radius: .7rem;
+    background: var(--surface-raised);
+  }
+  .current figcaption { margin-top: .5rem; min-width: 0; }
+  .current .name { display: block; font-weight: 600; overflow-wrap: anywhere; }
+  .current .path { display: block; font-size: .8rem; color: var(--muted); overflow-wrap: anywhere; }
+  .actions.wide > .button { flex: 1 1 8rem; }
+
+  /* One of three, like the tabs */
+  .segmented {
+    display: flex;
+    gap: .25rem;
+    padding: .25rem;
+    border-radius: var(--radius);
+    background: var(--surface-raised);
+  }
+  .segmented button {
+    flex: 1;
+    min-height: 2.75rem;
+    padding: 0 .5rem;
+    border: 0;
+    border-radius: .7rem;
+    background: none;
+    color: var(--muted);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .segmented button[aria-checked="true"] { background: var(--accent); color: var(--on-accent); }
+  .segmented button:disabled { cursor: default; }
+  .hint { margin: .5rem 0 0; font-size: .8rem; color: var(--muted); }
+  #controls h2 + .hint { margin: -.5rem 0 .75rem; }
+  #controls h2:not(:first-child) { margin-top: 1.25rem; }
+
+  .setting {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    align-items: center;
+    gap: .25rem 1rem;
+    padding: .6rem 0;
+  }
+  .setting + .setting { border-top: 1px solid var(--border); }
+  .setting label { font-weight: 500; }
+  .setting .hint { grid-column: 1 / -1; margin: 0; }
+  .setting .field { display: flex; align-items: center; gap: .4rem; color: var(--muted); }
+  .setting input {
+    width: 5.5rem;
+    min-height: 2.75rem;
+    padding: 0 .6rem;
+    border: 1px solid var(--border);
+    border-radius: .6rem;
+    background: var(--surface-raised);
+    color: var(--text);
+    font: inherit;
+    text-align: right;
+  }
 
   #status dl { display: grid; grid-template-columns: auto 1fr; gap: .35rem 1rem; margin: 0; font-size: .9rem; }
   #status dt { color: var(--muted); white-space: nowrap; }
@@ -400,12 +465,16 @@
   <symbol id="icon-trash" viewBox="0 0 24 24"><path d="M4 7h16m-10 4v6m4-6v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></symbol>
   <symbol id="icon-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
   <symbol id="icon-download" viewBox="0 0 24 24"><path d="M12 4v12m-5-5 5 5 5-5M4 20h16"/></symbol>
+  <symbol id="icon-pause" viewBox="0 0 24 24"><path d="M9 5v14m6-14v14"/></symbol>
+  <symbol id="icon-play" viewBox="0 0 24 24"><path d="M7 5v14l11-7z"/></symbol>
+  <symbol id="icon-next" viewBox="0 0 24 24"><path d="m6 5 9 7-9 7zm12 0v14"/></symbol>
 </svg>
 <template id="icon"><svg class="icon" aria-hidden="true"><use href=""/></svg></template>
 
 <header>
   <div class="wrap topbar">
     <h1 class="brand">Photo frame</h1>
+    <!-- Hidden for a Synology or Immich album, which has no Album tab -->
     <nav role="tablist" aria-label="Sections">
       <button role="tab" id="tab-frame" aria-controls="frame" aria-selected="true">Frame</button>
       <button role="tab" id="tab-album" aria-controls="album" aria-selected="false">Album</button>
@@ -430,7 +499,34 @@
 
 <main class="wrap">
   <section id="frame" role="tabpanel" aria-labelledby="tab-frame">
-    <!-- The frame's controls go here, above what it is doing -->
+    <div class="card" id="on-screen">
+      <h2>On screen</h2>
+      <figure class="current">
+        <img id="current-photo" alt="" hidden>
+        <figcaption><span class="name">No photo yet</span><span class="path"></span></figcaption>
+      </figure>
+      <div class="actions wide">
+        <button class="button" id="pause">
+          <svg class="icon" aria-hidden="true"><use href="#icon-pause"/></svg><span class="label">Pause</span>
+        </button>
+        <button class="button primary" id="next-photo">
+          <svg class="icon" aria-hidden="true"><use href="#icon-next"/></svg>Next photo
+        </button>
+      </div>
+    </div>
+
+    <div class="card" id="controls">
+      <h2 id="display-mode-label">Display</h2>
+      <p class="hint">Automatic follows motion. On and Off keep it that way regardless.</p>
+      <div class="segmented" role="radiogroup" aria-labelledby="display-mode-label" id="display-mode">
+        <button role="radio" aria-checked="false" data-mode="Automatic">Automatic</button>
+        <button role="radio" aria-checked="false" data-mode="On">On</button>
+        <button role="radio" aria-checked="false" data-mode="Off">Off</button>
+      </div>
+      <h2>Timing</h2>
+      <div id="settings"></div>
+    </div>
+
     <div class="card" id="now" aria-live="polite">
       <h2>Now</h2>
       <dl class="facts"></dl>
@@ -485,10 +581,18 @@
 
   const el = {
     tabs: [...document.querySelectorAll('[role="tab"]')],
+    tablist: document.querySelector('[role="tablist"]'),
     albumBar: document.getElementById('album-bar'),
     toast: document.getElementById('toast'),
     iconTemplate: document.getElementById('icon'),
 
+    currentPhoto: document.getElementById('current-photo'),
+    currentName: document.querySelector('.current .name'),
+    currentPath: document.querySelector('.current .path'),
+    pause: document.getElementById('pause'),
+    nextPhoto: document.getElementById('next-photo'),
+    displayModes: [...document.querySelectorAll('#display-mode [role="radio"]')],
+    settings: document.getElementById('settings'),
     nowFacts: document.querySelector('#now .facts'),
     statusList: document.querySelector('#status dl'),
 
@@ -657,6 +761,9 @@
     })();
     const slideshow = (() => {
       if (status.paused) return ['Paused', 'on the current photo'];
+      if (status.stalled) {
+        return ['Stalled', `no new photo since ${describeAge(status.last_photo_shown_seconds_ago)}`, true];
+      }
       if (status.waiting_for_a_photo) return ['Waiting', 'for a photo to be uploaded', true];
       return ['Playing', `changed ${describeAge(status.last_photo_shown_seconds_ago)}`];
     })();
@@ -702,7 +809,9 @@
     rows.push(['last photo fetched', describeAge(status.last_photo_fetched_seconds_ago), false]);
     if (status.mirror) {
       rows.push(['photos on the card',
-        `${status.mirror.photos_held} of ${status.mirror.photos_listed}`, false]);
+        `${status.mirror.photos_held} of ${status.mirror.photos_listed ?? '?'}`, false]);
+      rows.push(['photos rendered', `${status.mirror.photos_rendered}`, false]);
+      rows.push(['mirror size', describeBytes(status.mirror.bytes), false]);
       rows.push(['last sync', describeAge(status.mirror.last_sync_seconds_ago), false]);
     }
     rows.push(['uptime', describeFor(status.uptime_seconds).replace('for ', ''), false]);
@@ -719,20 +828,179 @@
     }
   }
 
+  function describeBytes(bytes) {
+    if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${Math.round(bytes / 1024 / 1024)} MB`;
+    return `${(bytes / 1024 / 1024 / 1024).toFixed(1)} GB`;
+  }
+
+  /* The settings by the names Home Assistant gives them. The frame says which it offers and in
+   * what range: the motion sensor's only with a motion sensor. */
+  const SETTINGS = {
+    interval: ['Interval', 'How long each photo is shown'],
+    standby_timeout: ['Standby timeout', 'How long nobody has to be seen before the display goes to standby'],
+    motion_hold: ['Hold time', 'How long motion stays on after the last movement'],
+  };
+
+  function renderOnScreen(status) {
+    const photo = status.current_photo;
+    el.currentName.textContent = photo ? photo.name : 'No photo yet';
+    el.currentPath.textContent = photo && photo.path !== photo.name ? photo.path : '';
+    /* Asked for again only when the photo changes. The address carries the photo's name only to
+     * tell one photo from the next; the frame serves whatever is on screen. */
+    const source = photo ? url('/api/frame/photo', { shown: photo.path }) : '';
+    if (el.currentPhoto.dataset.source !== source) {
+      el.currentPhoto.dataset.source = source;
+      el.currentPhoto.hidden = true;
+      if (source) {
+        el.currentPhoto.alt = photo.name;
+        el.currentPhoto.onload = () => { el.currentPhoto.hidden = false; };
+        /* An error screen, or a backend whose photos have no copy to hand: the name has to do */
+        el.currentPhoto.onerror = () => { el.currentPhoto.hidden = true; };
+        el.currentPhoto.src = source;
+      } else {
+        el.currentPhoto.removeAttribute('src');
+      }
+    }
+
+    el.pause.querySelector('use').setAttribute('href', status.paused ? '#icon-play' : '#icon-pause');
+    el.pause.querySelector('.label').textContent = status.paused ? 'Resume' : 'Pause';
+    el.pause.setAttribute('aria-pressed', String(status.paused));
+  }
+
+  function renderControls(status) {
+    for (const button of el.displayModes) {
+      button.setAttribute('aria-checked', String(button.dataset.mode === status.display_mode));
+      button.tabIndex = button.dataset.mode === status.display_mode ? 0 : -1;
+    }
+
+    for (const [key, setting] of Object.entries(status.settings)) {
+      let row = el.settings.querySelector(`[data-setting="${key}"]`);
+      if (!row) row = settingRow(key, setting);
+      const input = row.querySelector('input');
+      /* Never under somebody's thumb: a poll must not undo what is being typed */
+      if (document.activeElement !== input) input.value = setting.seconds;
+    }
+  }
+
+  function settingRow(key, setting) {
+    const [name, hint] = SETTINGS[key] || [key, ''];
+    const id = `setting-${key}`;
+    const label = document.createElement('label');
+    label.htmlFor = id;
+    label.textContent = name;
+    const input = document.createElement('input');
+    input.id = id;
+    input.type = 'number';
+    input.inputMode = 'numeric';
+    input.min = setting.min;
+    input.max = setting.max;
+    input.step = 1;
+    input.onchange = () => changeSetting(key, input);
+    const field = document.createElement('span');
+    field.className = 'field';
+    field.append(input, 's');
+    const description = document.createElement('p');
+    description.className = 'hint';
+    description.textContent = `${hint}, ${setting.min} to ${setting.max} seconds`;
+
+    const row = document.createElement('div');
+    row.className = 'setting';
+    row.dataset.setting = key;
+    row.append(label, field, description);
+    el.settings.append(row);
+    return row;
+  }
+
+  /* The last state shown, which a refused change goes back to */
+  let lastStatus = null;
+
+  function renderFrame(status) {
+    renderOnScreen(status);
+    renderControls(status);
+    renderNow(status);
+    renderStatus(status);
+    lastStatus = status;
+  }
+
   async function refreshStatus() {
     if (currentTab() !== 'frame' || document.hidden) return;
     try {
-      const status = await request('GET', '/api/status', {});
-      renderNow(status);
-      renderStatus(status);
+      renderFrame(await request('GET', '/api/status', {}));
     } catch (error) {
       showError(error);
     }
   }
 
-  /* Cheap enough to poll: the route reads values already in memory and touches no FTP */
-  setInterval(refreshStatus, 5000);
-  document.addEventListener('visibilitychange', refreshStatus);
+  /* A change goes through the slideshow, exactly as one from Home Assistant does. The answer is
+   * the frame as it was asked to be, shown at once; a look a moment later shows what the frame made
+   * of it, such as the display switching off. */
+  async function command(route, parameters, control) {
+    if (control) control.disabled = true;
+    try {
+      renderFrame(await request('POST', route, parameters));
+      setTimeout(refreshStatus, 700);
+    } catch (error) {
+      showError(error);
+      if (lastStatus) renderFrame(lastStatus);
+    } finally {
+      if (control) control.disabled = false;
+    }
+  }
+
+  function changeSetting(key, input) {
+    const seconds = Number(input.value);
+    if (!Number.isInteger(seconds) || seconds < Number(input.min) || seconds > Number(input.max)) {
+      showError(new Error(`${SETTINGS[key][0]} is a whole number of seconds from ${input.min} to ${input.max}`));
+      if (lastStatus) input.value = lastStatus.settings[key].seconds;
+      return;
+    }
+    command('/api/frame/setting', { name: key, seconds }, input);
+  }
+
+  el.pause.onclick = () => command('/api/frame/paused',
+    { paused: String(el.pause.getAttribute('aria-pressed') !== 'true') }, el.pause);
+  el.nextPhoto.onclick = () => command('/api/frame/next-photo', {}, el.nextPhoto);
+  for (const button of el.displayModes) {
+    button.onclick = () => {
+      if (button.getAttribute('aria-checked') === 'true') return;
+      command('/api/frame/display-mode', { mode: button.dataset.mode }, button);
+    };
+    /* Arrow keys move the choice, as in any other radio group */
+    button.onkeydown = (event) => {
+      const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
+      if (!step) return;
+      event.preventDefault();
+      const index = (el.displayModes.indexOf(button) + step + el.displayModes.length)
+        % el.displayModes.length;
+      el.displayModes[index].focus();
+      el.displayModes[index].click();
+    };
+  }
+
+  /* Cheap enough to poll: the route reads values already in memory and touches no FTP. The server
+   * answers one request at a time, so this rather than a connection held open; and only while the
+   * page is on screen, so that a phone in a pocket costs the frame nothing. */
+  const POLL_MILLISECONDS = 3000;
+  let poll = null;
+
+  function startPolling() {
+    if (poll === null) poll = setInterval(refreshStatus, POLL_MILLISECONDS);
+  }
+
+  function stopPolling() {
+    clearInterval(poll);
+    poll = null;
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopPolling();
+    } else {
+      refreshStatus();
+      startPolling();
+    }
+  });
 
   /* Album */
 
@@ -998,5 +1266,19 @@
     if (event.key === 'Escape' && !el.viewer.hidden) closeViewer();
   });
 
-  showTab(location.hash === '#album' ? 'album' : DEFAULT_TAB);
+  /* The frame is asked first, because whether there is an album tab at all depends on it: a
+   * Synology or Immich album cannot be browsed or changed from here */
+  (async () => {
+    let albumAvailable = true;
+    try {
+      const status = await request('GET', '/api/status', {});
+      renderFrame(status);
+      albumAvailable = status.album_can_be_changed;
+    } catch (error) {
+      showError(error);
+    }
+    el.tablist.hidden = !albumAvailable;
+    showTab(albumAvailable && location.hash === '#album' ? 'album' : DEFAULT_TAB);
+    if (!document.hidden) startPolling();
+  })();
 </script>

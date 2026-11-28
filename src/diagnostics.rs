@@ -10,11 +10,9 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
+    sync::{Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
-
-use crate::frame_state::{FrameState, Snapshot as FrameSnapshot};
 
 /// Names of the threads that report here. Constants rather than free strings so that a typo
 /// cannot quietly create a second entry for the same thread.
@@ -112,9 +110,6 @@ struct State {
 pub struct Diagnostics {
     started_at: Instant,
     state: Mutex<State>,
-    /// Motion, display and pause, read from the frame's own state rather than copied here. It
-    /// keeps to the same rule as this module: reading it never waits on anything stuck.
-    frame: OnceLock<Arc<FrameState>>,
 }
 
 impl Default for Diagnostics {
@@ -128,13 +123,7 @@ impl Diagnostics {
         Self {
             started_at: Instant::now(),
             state: Mutex::new(State::default()),
-            frame: OnceLock::new(),
         }
-    }
-
-    /// Includes the frame's state -- motion, display, pause -- in every snapshot from now on
-    pub fn watch_frame(&self, frame_state: Arc<FrameState>) {
-        let _ = self.frame.set(frame_state);
     }
 
     /// Records what `thread` is about to do. Called before the thing, never after: the whole point
@@ -214,7 +203,6 @@ impl Diagnostics {
             album_photos: state.album_photos,
             waiting_for_a_photo: state.waiting_for_a_photo,
             mirror: state.mirror.clone(),
-            frame: self.frame.get().map(|frame_state| frame_state.snapshot()),
         }
     }
 
@@ -260,8 +248,6 @@ pub struct Snapshot {
     pub album_photos: Option<usize>,
     pub waiting_for_a_photo: bool,
     pub mirror: Option<MirrorReport>,
-    /// [None] until [Diagnostics::watch_frame] has been called
-    pub frame: Option<FrameSnapshot>,
 }
 
 #[cfg(test)]
