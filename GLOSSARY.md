@@ -20,10 +20,27 @@ time. Rebuilt from a fresh listing when the album changes.
 _Avoid_: Playlist, queue, slideshow order
 
 **Round**:
-One pass through the display sequence, from the first photo to the last. On a large album a round
+One trip through the display sequence, from the first photo to the last. On a large album a round
 lasts hours, which is why a photo added part way through needs the sequence rebuilt rather than
 waiting for the next one.
-_Avoid_: Cycle, loop, iteration
+_Avoid_: Cycle, loop, iteration, pass
+
+**Mirror**:
+The copy of the album kept on the frame, and the only place the slideshow shows photos from. It
+is kept in step with the server in the background, so a server that is away changes nothing on
+screen.
+_Avoid_: Cache, offline copy, local album
+
+**Pass**:
+One listing of the album and the downloads it calls for, bringing the mirror in step with the
+server. About fetching photos, where a round is about showing them.
+_Avoid_: Refresh, cycle, round
+
+**Quarantine**:
+What a photo is in once it has failed to arrive whole in three passes running: left alone for a
+day, unless the server reports that it changed. It keeps one broken file from costing bandwidth
+every pass.
+_Avoid_: Blacklist, skip list
 
 **Stall**:
 The frame has stopped changing photos while the process is still alive and still answering

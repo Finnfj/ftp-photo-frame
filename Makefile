@@ -9,8 +9,9 @@ check:
 	cargo clippy --locked --all-targets -- --deny warnings
 	cargo test --locked --all-features
 
+# FILTER narrows the run to matching test names, e.g. make test FILTER=mirror::
 test:
-	cargo test --all-features
+	cargo test --all-features $(FILTER)
 
 # Build for the Raspberry Pi, copy to it, and run the checks there. Configure with PI_HOST and
 # PI_USER; see scripts/device-test.sh for the rest. Run this from a Linux shell (WSL on Windows).
