@@ -34,6 +34,7 @@ use crate::{
     cli::SourceSize,
     diagnostics::{Diagnostics, MirrorReport},
     metadata::{Location, Metadata},
+    refresh::Refresh,
 };
 
 /// Characters that cannot be part of a file name, or that would make the escaping ambiguous. The
@@ -143,6 +144,9 @@ pub struct Policy {
     pub quarantine_for: Duration,
     /// The share of the free space the mirror may occupy, as a blast radius rather than a budget
     pub free_space_share: f64,
+    /// How long the web app has to have left the album alone before a change made through it is
+    /// listed. Long enough to cover the gap between one upload of a batch and the next.
+    pub quiet_after_change: Duration,
 }
 
 impl Default for Policy {
@@ -159,6 +163,7 @@ impl Default for Policy {
             failures_before_quarantine: 3,
             quarantine_for: Duration::from_secs(24 * 60 * 60),
             free_space_share: 0.5,
+            quiet_after_change: Duration::from_secs(5),
         }
     }
 }
@@ -287,6 +292,9 @@ struct State<P> {
     failed_this_pass: std::collections::BTreeSet<String>,
     bulk_guard_tripped: bool,
     out_of_space: bool,
+    /// A change made through the web app has been listed, and the slideshow is yet to hear that
+    /// it is mirrored
+    change_to_announce: bool,
 }
 
 /// Leaves a server alone for a while after it has failed, for longer the more often it fails.
@@ -364,6 +372,9 @@ pub struct Mirror<A: ApiClient> {
     /// that a test can say what the time is, and can say that nobody knows.
     clock: fn() -> Option<DateTime<Utc>>,
     diagnostics: Option<std::sync::Arc<Diagnostics>>,
+    /// Changes made through the web app, which are listed ahead of the schedule. [None] when the
+    /// web app is not running, as nothing else changes the album from this side.
+    refresh: Option<Refresh>,
     state: Mutex<State<A::Photo>>,
 }
 
@@ -417,6 +428,7 @@ impl<A: ApiClient> Mirror<A> {
             cap,
             clock: trusted_now,
             diagnostics: None,
+            refresh: None,
             state: Mutex::new(State {
                 index,
                 listing: Vec::new(),
@@ -427,6 +439,7 @@ impl<A: ApiClient> Mirror<A> {
                 failed_this_pass: std::collections::BTreeSet::new(),
                 bulk_guard_tripped: false,
                 out_of_space: false,
+                change_to_announce: false,
             }),
         })
     }
@@ -440,6 +453,13 @@ impl<A: ApiClient> Mirror<A> {
     /// Reports what the mirror holds to the status page after every pass.
     pub fn with_diagnostics(mut self, diagnostics: Option<std::sync::Arc<Diagnostics>>) -> Self {
         self.diagnostics = diagnostics;
+        self
+    }
+
+    /// Lists the album as soon as the web app has changed it, and tells the slideshow once the
+    /// change is mirrored. See [Refresh].
+    pub fn with_refresh(mut self, refresh: Option<Refresh>) -> Self {
+        self.refresh = refresh;
         self
     }
 
@@ -502,12 +522,16 @@ impl<A: ApiClient> Mirror<A> {
 
     /// Lists the album if a listing is due, and answers whether one succeeded.
     fn list_if_due(&self, sort_by: SortBy) -> bool {
-        if !self.listing_is_due() {
+        let changed = self.change_wants_listing();
+        if !changed && !self.listing_is_due() {
             return false;
         }
         match self.inner.get_photo_metadata(sort_by) {
             Ok(listing) => {
                 self.accept_listing(listing);
+                if changed {
+                    self.lock().change_to_announce = true;
+                }
                 true
             }
             /* A failed listing must never be read as an empty album. This is the invariant the
@@ -552,6 +576,19 @@ impl<A: ApiClient> Mirror<A> {
             bulk_guard_tripped: status.bulk_guard_tripped,
             out_of_space: status.out_of_space,
         });
+    }
+
+    /// Whether the web app has changed the album since the last listing, and has since left it
+    /// alone for long enough to list it.
+    ///
+    /// Overrides both the schedule and a resting server, once: the change was made through that
+    /// very server moments ago, which is as good a sign as any that it is answering. Taken whether
+    /// or not the listing then succeeds, so a server that does fail it is left alone as usual
+    /// rather than asked again on every call.
+    fn change_wants_listing(&self) -> bool {
+        self.refresh
+            .as_ref()
+            .is_some_and(|refresh| refresh.take_listing(self.policy.quiet_after_change))
     }
 
     fn listing_is_due(&self) -> bool {
@@ -714,6 +751,7 @@ impl<A: ApiClient> Mirror<A> {
                 }
             }
         }
+        self.announce_a_mirrored_change();
         if wrote_anything {
             /* One directory sync for the whole pass rather than one per photo. Losing a name costs
              * a re-download; losing the bytes behind a name would serve a broken photo for ever,
@@ -734,6 +772,31 @@ impl<A: ApiClient> Mirror<A> {
             self.save_index();
         }
         wrote_anything || rendered_anything
+    }
+
+    /// Tells the slideshow to rebuild its display sequence once a change made through the web app
+    /// has been listed and fetched.
+    ///
+    /// Not before: a sequence rebuilt while the new photo is still downloading would leave it out,
+    /// and wait for the next round after all. A deleted photo needs no download, and is left out
+    /// of the very next sequence because that is built from the listing that no longer has it.
+    /// Nor is the slideshow kept waiting on a server that has stopped answering mid-pass, or on a
+    /// card that is full: what did arrive is worth showing now.
+    fn announce_a_mirrored_change(&self) {
+        let Some(refresh) = &self.refresh else {
+            return;
+        };
+        let stuck = {
+            let state = self.lock();
+            if !state.change_to_announce {
+                return;
+            }
+            state.out_of_space || state.server.resting(&self.policy)
+        };
+        if stuck || self.next_to_fetch().is_none() {
+            self.lock().change_to_announce = false;
+            refresh.mirrored();
+        }
     }
 
     /// Scales mirrored photos for the screen until the budget runs out.
@@ -1418,6 +1481,184 @@ mod tests {
             keys(&mirror.get_photo_metadata(SortBy::TakenTime).unwrap()).len(),
             2,
             "a server that will not answer has not deleted anybody's photos"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// Opens a mirror the way the frame does when the web app is running, and hands back the
+    /// handle the web app reports its changes through.
+    fn open_with_web_app(
+        inner: FakeApiClient,
+        directory: &Path,
+    ) -> (Mirror<FakeApiClient>, Refresh) {
+        let refresh = Refresh::default();
+        let mirror = open(inner, directory).with_refresh(Some(refresh.clone()));
+        (mirror, refresh)
+    }
+
+    /// Lets the web app's spell of changes end, so that the mirror is free to list them
+    fn let_the_web_app_settle() {
+        MockClock::advance(Policy::default().quiet_after_change);
+    }
+
+    /// The reason the web app exists: a photo uploaded through it appears within a pass, not
+    /// when the six hour schedule next comes round.
+    #[test]
+    fn a_photo_uploaded_through_the_web_app_is_mirrored_ahead_of_the_schedule() {
+        let directory = temporary_directory("uploaded");
+        let (mirror, refresh) =
+            open_with_web_app(FakeApiClient::with_album(&["a.jpg"]), &directory);
+        mirror_everything(&mirror);
+
+        mirror.inner.set_album(&["a.jpg", "uploaded.jpg"]);
+        refresh.change().made();
+        let_the_web_app_settle();
+        let photos = mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+
+        assert_eq!(keys(&photos), vec!["a.jpg", "uploaded.jpg"]);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// The web page uploads a batch one photo after another. Listing after each would list a
+    /// whole album per photo, over a server this frame is supposed to be polite to.
+    #[test]
+    fn a_burst_of_uploads_is_listed_once() {
+        let directory = temporary_directory("burst");
+        let (mirror, refresh) =
+            open_with_web_app(FakeApiClient::with_album(&["a.jpg"]), &directory);
+        mirror_everything(&mirror);
+        let before = mirror.inner.listings();
+
+        let quiet = Policy::default().quiet_after_change;
+        let batch = ["one.jpg", "two.jpg", "three.jpg"];
+        for uploaded in 1..=batch.len() {
+            let upload = refresh.change();
+            MockClock::advance(quiet / 2);
+            mirror
+                .inner
+                .set_album(&[&["a.jpg"], &batch[..uploaded]].concat());
+            upload.made();
+            /* The page sends the next photo straight away, and meanwhile the fetcher keeps asking
+             * the mirror for idle work */
+            MockClock::advance(quiet / 2);
+            while mirror.work_while_idle() {}
+        }
+        let during = mirror.inner.listings() - before;
+        let_the_web_app_settle();
+        while mirror.work_while_idle() {}
+        MockClock::advance(quiet);
+        while mirror.work_while_idle() {}
+
+        assert_eq!(during, 0, "nothing is listed while the batch is arriving");
+        assert_eq!(
+            mirror.inner.listings() - before,
+            1,
+            "and the batch is listed once it is in"
+        );
+        assert_eq!(
+            keys(&mirror.get_photo_metadata(SortBy::TakenTime).unwrap()),
+            vec!["a.jpg", "one.jpg", "two.jpg", "three.jpg"]
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// A sequence rebuilt while the new photo is still on its way would leave it out, and it
+    /// would wait for the next round after all.
+    #[test]
+    fn the_slideshow_hears_of_an_upload_only_once_it_is_mirrored() {
+        let directory = temporary_directory("announced");
+        let refresh = Refresh::default();
+        let policy = Policy {
+            /* Idle work then lists and has no time left to download anything in */
+            idle_slice: Duration::ZERO,
+            ..Policy::default()
+        };
+        let mirror = Mirror::open(FakeApiClient::with_album(&["a.jpg"]), &directory, policy)
+            .unwrap()
+            .with_clock(a_known_monday)
+            .with_refresh(Some(refresh.clone()));
+        mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+
+        mirror.inner.set_album(&["a.jpg", "uploaded.jpg"]);
+        refresh.change().made();
+        let_the_web_app_settle();
+        mirror.work_while_idle();
+        let told_while_downloading = refresh.take();
+        mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+
+        assert!(
+            !told_while_downloading,
+            "the upload is listed but not here yet"
+        );
+        assert!(refresh.take(), "and once it is here, the slideshow is told");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// A deletion made through the web app is deliberate, but it still waits out the grace
+    /// period before the copy goes: the web app does not write into the mirror, and the listing
+    /// it asked for is no more trustworthy than any other. It is the display that has to drop
+    /// the photo at once, and it does, because the display sequence is built from the listing.
+    #[test]
+    fn a_photo_deleted_through_the_web_app_stops_being_shown_after_the_listing() {
+        let directory = temporary_directory("deleted");
+        let (mirror, refresh) = open_with_web_app(
+            FakeApiClient::with_album(&["a.jpg", "b.jpg", "c.jpg", "deleted.jpg"]),
+            &directory,
+        );
+        mirror_everything(&mirror);
+
+        mirror.inner.set_album(&["a.jpg", "b.jpg", "c.jpg"]);
+        refresh.change().made();
+        let_the_web_app_settle();
+        while mirror.work_while_idle() {}
+
+        assert!(refresh.take(), "the slideshow has to rebuild its sequence");
+        assert_eq!(
+            keys(&mirror.get_photo_metadata(SortBy::TakenTime).unwrap()),
+            vec!["a.jpg", "b.jpg", "c.jpg"],
+            "and the rebuilt sequence must not hold the deleted photo"
+        );
+        assert!(
+            mirror.lock().index.entries.contains_key("deleted.jpg"),
+            "the copy itself stays for the grace period, like any photo missing from a listing"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// Mirroring the photo is half of it. The display sequence holds the rest of a round that
+    /// can last hours, so the slideshow has to rebuild it for the photo to show up in this one.
+    #[test]
+    fn a_photo_uploaded_through_the_web_app_joins_the_current_round() {
+        let directory = temporary_directory("joins-round");
+        let (mirror, refresh) = open_with_web_app(
+            FakeApiClient::with_album(&["a.jpg", "b.jpg", "c.jpg"]),
+            &directory,
+        );
+        mirror_everything(&mirror);
+        /* On the server from now on, but not listed until somebody says so */
+        mirror
+            .inner
+            .set_album(&["a.jpg", "b.jpg", "c.jpg", "uploaded.jpg"]);
+        let mut slideshow = crate::slideshow::Slideshow::new(
+            mirror,
+            crate::test_helpers::rand::FakeRandom::default(),
+            chrono::Locale::POSIX,
+            None,
+        )
+        .with_refresh(Some(refresh.clone()));
+        assert_eq!(slideshow.get_next_photo().unwrap().key, "a.jpg");
+
+        /* Uploaded through the web app while a.jpg is on screen */
+        refresh.change().made();
+        let_the_web_app_settle();
+        while slideshow.work_while_idle() {}
+        let mut shown = || slideshow.get_next_photo().unwrap().key;
+        let rest_of_the_round: Vec<String> = (0..4).map(|_| shown()).collect();
+
+        assert!(
+            rest_of_the_round.contains(&"uploaded.jpg".to_string()),
+            "the old round had only b.jpg and c.jpg left, then a new one would have started with \
+             a.jpg: {rest_of_the_round:?}"
         );
         let _ = fs::remove_dir_all(&directory);
     }
