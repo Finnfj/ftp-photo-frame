@@ -180,11 +180,15 @@ paused, and what the motion sensor sees. The photos are under **Album**.
 It follows the light or dark setting of the phone or computer it is
 opened on.
 
-A photo uploaded this way does not wait for the current round through
-the album to finish: the display sequence is rebuilt from a fresh
-listing as soon as the upload lands. One photo has usually already been
-fetched ahead of the one on screen, so the new photo appears within two
-`--interval`s rather than one. Note that rebuilding restarts the round,
+A photo uploaded this way does not wait for `--sync-interval` or for
+the current round through the album to finish. Once the web app has
+been left alone for five seconds, the frame lists the album, downloads
+what changed, and rebuilds the display sequence from that listing, so a
+batch of uploads costs one listing rather than one per photo. A photo
+deleted through the web app leaves the slideshow the same way, although
+its copy on the frame is kept for the usual grace period. One photo has
+usually already been fetched ahead of the one on screen, so the new
+photo appears within two `--interval`s rather than one. Note that rebuilding restarts the round,
 so with `--order by-date` the slideshow returns to the oldest photo,
 and with `--order random` the photos are shuffled again.
 

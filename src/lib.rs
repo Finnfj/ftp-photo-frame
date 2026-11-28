@@ -38,8 +38,9 @@ use crate::{
     img::{DynamicImage, Framed},
     metadata::FromEnv,
     rand::Random,
+    refresh::Refresh,
     sdl::{Sdl, TextureIndex},
-    slideshow::{Refresh, Slideshow},
+    slideshow::Slideshow,
     standby::{DisplayState, Standby, StandbySwitch},
     update::UpdateNotification,
 };
@@ -65,6 +66,7 @@ pub mod mirror;
 #[cfg(feature = "mqtt")]
 mod mqtt;
 mod rand;
+mod refresh;
 mod slideshow;
 mod transition;
 mod update;
@@ -209,6 +211,7 @@ where
                 &diagnostics,
                 screen_size,
                 &mirror_directory,
+                None,
             )?,
             sdl,
             random,
@@ -229,6 +232,7 @@ where
                 &diagnostics,
                 screen_size,
                 &mirror_directory,
+                None,
             )?,
             sdl,
             random,
@@ -254,7 +258,8 @@ where
                 Some(mirror::Album::in_directory(&mirror_directory)),
             )?;
             /* The web app keeps talking to the server: it exists to change what is in the album,
-             * which the mirror cannot do. Only the slideshow is moved onto the mirror. */
+             * which the mirror cannot do. Only the slideshow is moved onto the mirror, which hears
+             * of every change the web app makes and lists the server for it straight away. */
             slideshow_loop(
                 cli,
                 mirrored(
@@ -263,6 +268,7 @@ where
                     &diagnostics,
                     screen_size,
                     &mirror_directory,
+                    refresh.clone(),
                 )?,
                 sdl,
                 random,
@@ -280,8 +286,8 @@ where
     }
 }
 
-/// Starts serving the web app, and hands back the handle the slideshow watches for changes made
-/// through it. [None] when no `--web-password` was given, which is what switches the web app off.
+/// Starts serving the web app, and hands back the handle the mirror and the slideshow watch for
+/// changes made through it. [None] when no `--web-password` was given, which is what switches the web app off.
 #[cfg(feature = "web")]
 fn start_web_app<T: crate::ftp::FtpTransport>(
     cli: &Cli,
@@ -369,6 +375,7 @@ fn mirrored<A: api_client::ApiClient>(
     diagnostics: &Arc<Diagnostics>,
     screen_size: (u32, u32),
     directory: &std::path::Path,
+    refresh: Option<Refresh>,
 ) -> Result<mirror::Mirror<A>> {
     let policy = mirror::Policy {
         sync_interval: Duration::from_secs(u64::from(cli.sync_interval_minutes) * 60),
@@ -376,7 +383,8 @@ fn mirrored<A: api_client::ApiClient>(
     };
     Ok(mirror::Mirror::open(api_client, directory, policy)?
         .with_diagnostics(Some(Arc::clone(diagnostics)))
-        .with_renderer(Some(mirror::Renderer::for_screen(screen_size))))
+        .with_renderer(Some(mirror::Renderer::for_screen(screen_size)))
+        .with_refresh(refresh))
 }
 
 /// Starts publishing the frame to Home Assistant. [None] when no `--mqtt-broker` was given.

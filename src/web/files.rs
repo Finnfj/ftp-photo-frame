@@ -19,7 +19,7 @@ use rand::{RngExt, rng};
 use crate::{
     api_client::ftp_client::{EXCLUDED_DIRECTORIES, PHOTO_EXTENSIONS, is_photo},
     ftp::{EntryKind, FtpSession, FtpTransport, validate_path, with_reconnect},
-    slideshow::Refresh,
+    refresh::Refresh,
 };
 
 /// Bounds a path so that a request cannot make the program build an arbitrarily long FTP command
@@ -107,7 +107,7 @@ impl<T: FtpTransport> FtpFiles<T> {
         }
     }
 
-    /// Lets a test hold on to the handle the slideshow would be watching
+    /// Lets a test hold on to the handle the mirror would be watching
     #[cfg(test)]
     fn with_refresh(mut self, refresh: Refresh) -> Self {
         self.refresh = refresh;
@@ -172,6 +172,9 @@ impl<T: FtpTransport> FtpFiles<T> {
     ) -> Result<String> {
         let path = resolve(&self.session.root, directory)?;
         let name = sanitize_file_name(name)?;
+        /* Under way for as long as the bytes are arriving, which over a phone's Wi-Fi can be the
+         * longest part of a batch, so that the mirror does not list half way through one */
+        let change = self.refresh.change();
 
         /* Listing the directory also establishes the session, so that the upload below, which
          * cannot be retried, does not have to open one. */
@@ -217,16 +220,17 @@ impl<T: FtpTransport> FtpFiles<T> {
             return Err(error);
         }
 
-        self.refresh.request();
+        change.made();
         Ok(name)
     }
 
     pub fn delete_photo(&self, photo: &str) -> Result<()> {
         let path = resolve_photo(&self.session.root, photo)?;
+        let change = self.refresh.change();
         self.retrying(|transport| transport.delete_file(&path))?;
-        /* The rest of the round still lists the deleted photo, and the slideshow burns a second on
-         * PhotoNotFound every time it reaches it. Rebuilding costs one listing and ends that. */
-        self.refresh.request();
+        /* The mirror still holds the photo and the rest of the round still lists it, so without a
+         * listing it would go on being shown */
+        change.made();
         Ok(())
     }
 
@@ -234,11 +238,14 @@ impl<T: FtpTransport> FtpFiles<T> {
     pub fn create_directory(&self, parent: &str, name: &str) -> Result<String> {
         let path = resolve(&self.session.root, parent)?;
         let name = sanitize_directory_name(name)?;
+        let change = self.refresh.change();
         self.retrying(|transport| transport.create_directory(&join(&path, &name)))
             .map_err(name_taken)?;
-        /* A new directory cannot hold photos yet, but it may be the target of the upload that
-         * follows, and refreshing now is cheaper than reasoning about whether it was */
-        self.refresh.request();
+        /* A new directory holds no photos yet, so on its own this changes nothing on the frame.
+         * It is reported like any other change all the same: it is usually the start of a batch
+         * of uploads into it, which it then joins, and listing every change is simpler to trust
+         * than reasoning about which ones could matter. */
+        change.made();
         Ok(name)
     }
 
@@ -249,10 +256,12 @@ impl<T: FtpTransport> FtpFiles<T> {
             ))
         }
         let path = resolve(&self.session.root, directory)?;
+        let change = self.refresh.change();
         self.retrying(|transport| transport.delete_directory(&path))
             .map_err(directory_not_empty)?;
-        /* Only empty directories can go, so nothing the slideshow is showing disappeared with it.
-         * The listing the web app shows did change, but that is the browser's copy, not ours. */
+        /* Only empty directories can go, so no photo went with it; see create_directory for why
+         * it is reported anyway. It usually ends a batch of deletions, which it then joins. */
+        change.made();
         Ok(())
     }
 
@@ -529,7 +538,7 @@ fn refusal(error: &anyhow::Error) -> Option<String> {
 mod tests {
     use super::*;
 
-    use std::io::Cursor;
+    use std::{io::Cursor, time::Duration};
 
     use chrono::TimeZone;
     use mockall::predicate::eq;
@@ -776,6 +785,11 @@ mod tests {
         )
     }
 
+    /// Whether the mirror, looking now, would list the album because of a change made here
+    fn asks_for_a_listing(refresh: &Refresh) -> bool {
+        refresh.take_listing(Duration::ZERO)
+    }
+
     fn connected() -> MockFtpTransport {
         let mut transport = MockFtpTransport::new();
         transport.expect_is_connected().return_const(true);
@@ -969,7 +983,7 @@ mod tests {
     }
 
     #[test]
-    fn upload_requests_a_slideshow_refresh() {
+    fn an_upload_asks_the_mirror_for_a_listing() {
         let mut transport = connected();
         transport.expect_list_dir().return_once(|_| Ok(vec![]));
         transport.expect_store().return_once(|_, _| Ok(5));
@@ -982,13 +996,56 @@ mod tests {
             .unwrap();
 
         assert!(
-            refresh.take(),
+            asks_for_a_listing(&refresh),
             "an uploaded photo has to reach the slideshow before its round ends"
         );
     }
 
+    /// The web page uploads a batch one photo at a time, and a photo can take longer to arrive
+    /// than the mirror waits for things to settle. Listing half way through one would cost a
+    /// listing per photo of the batch.
     #[test]
-    fn a_failed_upload_does_not_request_a_refresh() {
+    fn an_upload_holds_the_listing_back_while_its_bytes_are_arriving() {
+        let refresh = Refresh::default();
+        let watched = refresh.clone();
+        let mut transport = connected();
+        transport.expect_list_dir().return_once(|_| Ok(vec![]));
+        transport.expect_store().return_once(move |_, _| {
+            assert!(
+                !asks_for_a_listing(&watched),
+                "an upload that is still arriving is not finished changing the album"
+            );
+            Ok(5)
+        });
+        transport.expect_rename().return_once(|_, _| Ok(()));
+        files(transport)
+            .with_refresh(refresh.clone())
+            .upload("", "first.jpg", 5, &mut Cursor::new(b"photo"))
+            .unwrap();
+        /* A first upload has finished, so without the second one holding it back the listing
+         * would be taken now */
+        let mut transport = connected();
+        transport.expect_list_dir().return_once(|_| Ok(vec![]));
+        let watched = refresh.clone();
+        transport.expect_store().return_once(move |_, _| {
+            assert!(!asks_for_a_listing(&watched));
+            Ok(5)
+        });
+        transport.expect_rename().return_once(|_, _| Ok(()));
+
+        files(transport)
+            .with_refresh(refresh.clone())
+            .upload("", "second.jpg", 5, &mut Cursor::new(b"photo"))
+            .unwrap();
+
+        assert!(
+            asks_for_a_listing(&refresh),
+            "and once the batch is in, both photos are listed together"
+        );
+    }
+
+    #[test]
+    fn a_failed_upload_does_not_ask_for_a_listing() {
         let mut transport = connected();
         transport.expect_list_dir().return_once(|_| Ok(vec![]));
         transport.expect_store().return_once(|_, _| Ok(3));
@@ -998,7 +1055,7 @@ mod tests {
 
         let _ = files.upload("", "IMG_1234.jpg", 5, &mut Cursor::new(b"pho"));
 
-        assert!(!refresh.take());
+        assert!(!asks_for_a_listing(&refresh));
     }
 
     #[test]
@@ -1023,7 +1080,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_photo_requests_a_slideshow_refresh() {
+    fn delete_photo_asks_the_mirror_for_a_listing() {
         let mut transport = connected();
         transport.expect_delete_file().return_once(|_| Ok(()));
         let refresh = Refresh::default();
@@ -1032,13 +1089,13 @@ mod tests {
         files.delete_photo("summer/IMG_1234.jpg").unwrap();
 
         assert!(
-            refresh.take(),
-            "the rest of the round still lists the deleted photo, and stalls a second on each"
+            asks_for_a_listing(&refresh),
+            "the mirror still holds the deleted photo, so without a listing it goes on being shown"
         );
     }
 
     #[test]
-    fn a_failed_delete_does_not_request_a_refresh() {
+    fn a_failed_delete_does_not_ask_for_a_listing() {
         let mut transport = connected();
         transport
             .expect_delete_file()
@@ -1048,7 +1105,7 @@ mod tests {
 
         let _ = files.delete_photo("summer/IMG_1234.jpg");
 
-        assert!(!refresh.take());
+        assert!(!asks_for_a_listing(&refresh));
     }
 
     #[test]
@@ -1077,7 +1134,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_directory_does_not_request_a_refresh() {
+    fn delete_directory_asks_the_mirror_for_a_listing() {
         let mut transport = connected();
         transport.expect_delete_directory().return_once(|_| Ok(()));
         let refresh = Refresh::default();
@@ -1085,10 +1142,7 @@ mod tests {
 
         files.delete_directory("summer").unwrap();
 
-        assert!(
-            !refresh.take(),
-            "only empty directories can go, so the display sequence cannot have held anything in it"
-        );
+        assert!(asks_for_a_listing(&refresh));
     }
 
     #[test]

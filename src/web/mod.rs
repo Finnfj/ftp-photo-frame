@@ -15,7 +15,7 @@ use std::{io::Read, net::SocketAddr, sync::Arc, time::Duration};
 use anyhow::{Result, anyhow};
 use tiny_http::{Header, Request, Response, Server};
 
-pub use crate::slideshow::Refresh;
+pub use crate::refresh::Refresh;
 
 use crate::diagnostics::{Diagnostics, WEB};
 
@@ -354,7 +354,10 @@ mod tests {
 
         assert!(head.starts_with("HTTP/1.1 201"), "was {head}");
         assert!(answer.contains("IMG_1234.jpg"), "was {answer}");
-        assert!(refresh.take(), "an upload has to reach the slideshow");
+        assert!(
+            refresh.take_listing(Duration::ZERO),
+            "an upload has to reach the mirror"
+        );
     }
 
     #[test]

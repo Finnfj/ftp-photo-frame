@@ -1,12 +1,4 @@
-use std::{
-    fmt,
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
 
 #[cfg(test)]
 use crate::test_helpers::fake_sleep as thread_sleep;
@@ -23,29 +15,8 @@ use crate::{
     diagnostics::Diagnostics,
     metadata::Metadata,
     rand::Random,
+    refresh::Refresh,
 };
-
-/// Tells the slideshow that what it is showing has changed on the server.
-///
-/// The display sequence is otherwise only rebuilt once it has run out, which for a large album is
-/// hours. A photo uploaded from the web app has to appear long before that, or uploading it was
-/// pointless.
-#[derive(Clone, Debug, Default)]
-pub struct Refresh(Arc<AtomicBool>);
-
-impl Refresh {
-    /// Asks for the sequence to be rebuilt from a fresh listing. Only the web app changes the
-    /// album, so without it there is nothing to ask for.
-    #[cfg(any(feature = "web", test))]
-    pub fn request(&self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-
-    /// True at most once per [Refresh::request], so that one change rebuilds the sequence once
-    pub fn take(&self) -> bool {
-        self.0.swap(false, Ordering::Relaxed)
-    }
-}
 
 /// The album has no photos in it at all.
 ///
@@ -146,8 +117,9 @@ impl<A: ApiClient, R: Random> Slideshow<A, R> {
         loop {
             if self.refresh.as_ref().is_some_and(Refresh::take) {
                 /* What is left of the sequence predates the change, so it is dropped and rebuilt
-                 * from a fresh listing. This restarts the round, which is the point: the photo
-                 * somebody just uploaded should show up now rather than in a few hours. */
+                 * from the listing the mirror has just made for it. This restarts the round, which
+                 * is the point: the photo somebody just uploaded should show up now rather than in
+                 * a few hours. */
                 log::info!("The album changed, rebuilding the display sequence");
                 self.photo_display_sequence.clear();
             }
@@ -885,7 +857,7 @@ mod tests {
     /// Without this, a photo uploaded through the web app would only be shown once the current
     /// round has run out, which for a large album is hours away
     #[test]
-    fn get_next_photo_rebuilds_the_sequence_when_a_refresh_was_requested() {
+    fn get_next_photo_rebuilds_the_sequence_once_a_change_is_mirrored() {
         let mut transport = MockFtpTransport::new();
         transport.expect_is_connected().return_const(true);
         transport.expect_size().returning(|_| Ok(None));
@@ -901,7 +873,7 @@ mod tests {
             new_ftp_slideshow(transport, FakeRandom::default()).with_refresh(Some(refresh.clone()));
         slideshow.photo_display_sequence = vec![new_ftp_photo("stale.jpg")];
 
-        refresh.request();
+        refresh.mirrored();
         let result = slideshow.get_next_photo();
 
         assert_eq!(
@@ -929,7 +901,7 @@ mod tests {
         let mut slideshow =
             new_ftp_slideshow(transport, FakeRandom::default()).with_refresh(Some(refresh.clone()));
 
-        refresh.request();
+        refresh.mirrored();
         slideshow.get_next_photo().unwrap();
         slideshow.get_next_photo().unwrap();
     }
