@@ -400,7 +400,7 @@ impl<A: ApiClient> Mirror<A> {
         fs::create_dir_all(&renders)
             .with_context(|| format!("Could not make {}", renders.display()))?;
         sweep_temporary_files(&renders);
-        let index_file = directory.join("index.json");
+        let index_file = directory.join(INDEX_FILE);
 
         sweep_temporary_files(&photos);
         let index = read_index(&index_file).unwrap_or_else(|error| {
@@ -1151,26 +1151,36 @@ impl<A: ApiClient> ApiClient for Mirror<A> {
     }
 }
 
-/// The file a mirrored photo lives in, for anything outside the mirror that would rather read
-/// the album from the card than from the server.
-///
-/// Free function rather than a method because the web app needs it while the mirror itself is
-/// owned by the photo fetcher, and because it is the one piece of the layout worth sharing: the
-/// name is the photo's own path, escaped.
-pub fn mirrored_photo(photos: &Path, key: &str) -> Option<PathBuf> {
+/// The file a mirrored photo lives in. The name is the photo's own path, escaped.
+fn mirrored_photo(photos: &Path, key: &str) -> Option<PathBuf> {
     let name = percent_encoding::utf8_percent_encode(key, ESCAPED_IN_FILE_NAMES).to_string();
     (name.len() <= LONGEST_FILE_NAME).then(|| photos.join(name))
 }
 
-/// Where a mirrored album's files are, for anything outside the mirror that would rather read
-/// the album from the card than from the server.
+/// What the mirror's index is kept in, beside the photos and their renderings
+const INDEX_FILE: &str = "index.json";
+
+/// A mirrored album as it lies on the card, for anything outside the mirror that would rather read
+/// the album from there than from the server.
 ///
 /// The web app is the one such thing: it makes the gallery's previews from these, which is what
-/// lets the gallery work while the server is away.
+/// lets the gallery work while the server is away. It is apart from [Mirror] because the mirror
+/// itself is owned by the photo fetcher.
 #[derive(Clone, Debug)]
 pub struct Album {
-    pub photos: PathBuf,
-    pub renders: PathBuf,
+    photos: PathBuf,
+    renders: PathBuf,
+    index: PathBuf,
+}
+
+/// The mirror's copy of one photo
+#[derive(Clone, Debug)]
+pub struct MirroredCopy {
+    /// The backend's change signal for the version held, as [PhotoFacts] has it
+    pub fingerprint: Option<String>,
+    pub photo: PathBuf,
+    /// The screen-sized copy, when there is one made from the version held
+    pub rendering: Option<PathBuf>,
 }
 
 impl Album {
@@ -1178,7 +1188,62 @@ impl Album {
         Self {
             photos: mirror_directory.join("photos"),
             renders: mirror_directory.join("renders"),
+            index: mirror_directory.join(INDEX_FILE),
         }
+    }
+
+    /// The copy of the photo `key` the mirror holds, or [None] when it holds none.
+    ///
+    /// Read from the index on the card, which the mirror saves at the end of a pass, after the
+    /// photos it describes: it can be behind the files, never ahead of them. A photo replaced in
+    /// the pass still under way reads as the version before, and asked for as the new one, does
+    /// not match.
+    pub fn copy_of(&self, key: &str) -> Option<MirroredCopy> {
+        let index = read_index(&self.index).ok()?;
+        let entry = index.entries.get(key).filter(|entry| entry.bytes > 0)?;
+        Some(MirroredCopy {
+            fingerprint: entry.fingerprint.clone(),
+            photo: mirrored_photo(&self.photos, key)?,
+            rendering: entry
+                .render
+                .as_ref()
+                .and_then(|_| mirrored_photo(&self.renders, key)),
+        })
+    }
+}
+
+/// Builds an album on the card the way a pass leaves one, for tests outside the mirror that read
+/// it, without the index's format leaving this module
+#[cfg(test)]
+impl Album {
+    /// Holds each of `photos`, given as its key, its fingerprint and its bytes
+    pub fn holding(directory: &Path, photos: &[(&str, Option<&str>, &[u8])]) -> Self {
+        let album = Self::in_directory(directory);
+        fs::create_dir_all(&album.photos).unwrap();
+        fs::create_dir_all(&album.renders).unwrap();
+        let mut index = Index::default();
+        for (key, fingerprint, bytes) in photos {
+            fs::write(mirrored_photo(&album.photos, key).unwrap(), bytes).unwrap();
+            index.entries.insert(
+                key.to_string(),
+                Entry {
+                    fingerprint: fingerprint.map(str::to_string),
+                    bytes: bytes.len() as u64,
+                    ..Entry::default()
+                },
+            );
+        }
+        fs::write(&album.index, serde_json::to_vec(&index).unwrap()).unwrap();
+        album
+    }
+
+    /// With a screen-sized copy of `key`, made from the version held
+    pub fn with_rendering(self, key: &str, bytes: &[u8]) -> Self {
+        let mut index = read_index(&self.index).unwrap();
+        index.entries.get_mut(key).unwrap().render = Some("for this screen".to_string());
+        fs::write(mirrored_photo(&self.renders, key).unwrap(), bytes).unwrap();
+        fs::write(&self.index, serde_json::to_vec(&index).unwrap()).unwrap();
+        self
     }
 }
 

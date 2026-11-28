@@ -269,6 +269,15 @@ impl<T: FtpTransport> ApiClient for FtpApiClient<T> {
     }
 }
 
+/// Whether a fingerprint [FtpApiClient::photo_facts] made is of the photo as a listing reported
+/// it with `modified`, written the way [DateTime::to_rfc3339] writes it. Beside the code that
+/// makes fingerprints, so that what one looks like is known in one place.
+/* Asked only by the web app, which a build without it does not have */
+#[cfg_attr(not(feature = "web"), allow(dead_code))]
+pub fn is_fingerprint_of(fingerprint: &str, modified: &str) -> bool {
+    fingerprint.split(' ').next() == Some(modified)
+}
+
 /// A photo found below the directory the share link points at
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FtpPhoto {
@@ -1190,6 +1199,27 @@ mod tests {
 
         assert_ne!(listed_at(4096).fingerprint, listed_at(4097).fingerprint);
         assert!(listed_at(4096).fingerprint.is_some());
+    }
+
+    /// The web app knows a photo's version by the modified time its own listing reported
+    #[test]
+    fn a_fingerprint_is_known_by_the_modified_time_it_was_listed_with() {
+        let modified = timestamp(18).to_rfc3339();
+        let other = timestamp(19).to_rfc3339();
+        let with_size = facts_of_the_only_photo(new_file_of_size("a.jpg", Some(18), 4096))
+            .fingerprint
+            .unwrap();
+        let without_size = facts_of_the_only_photo(new_file("a.jpg", Some(18)))
+            .fingerprint
+            .unwrap();
+        let without_time = facts_of_the_only_photo(new_file_of_size("a.jpg", None, 4096))
+            .fingerprint
+            .unwrap();
+
+        assert!(is_fingerprint_of(&with_size, &modified));
+        assert!(is_fingerprint_of(&without_size, &modified));
+        assert!(!is_fingerprint_of(&with_size, &other));
+        assert!(!is_fingerprint_of(&without_time, &modified));
     }
 
     /// Lists a directory holding just `entry`, and answers what the client says about it

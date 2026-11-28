@@ -17,10 +17,12 @@ use serde_json::json;
 use subtle::ConstantTimeEq;
 
 use crate::{
+    api_client::ftp_client,
     diagnostics::{Diagnostics, Snapshot},
     frame_state::{Command, Control, DisplayMode, Setting, Snapshot as FrameSnapshot},
     ftp::FtpTransport,
     http::Url,
+    mirror::MirroredCopy,
     standby::Motion,
     web::{
         edit::{self, Crop, Edit, EditRefused},
@@ -176,35 +178,50 @@ pub struct AppState<T> {
 }
 
 impl<T> AppState<T> {
-    /// The first `max_bytes` of a mirrored photo, where the album is on the card. `key` is the
-    /// photo's path as the album has it; see [FtpFiles::album_key].
-    fn mirrored_head(&self, key: &str, max_bytes: usize) -> Option<Bytes> {
-        use std::io::Read as _;
-        let file = crate::mirror::mirrored_photo(&self.mirror.as_ref()?.photos, key)?;
-        let mut head = Vec::new();
-        std::fs::File::open(file)
-            .ok()?
-            .take(max_bytes as u64)
-            .read_to_end(&mut head)
-            .ok()?;
-        (!head.is_empty()).then(|| Bytes::from(head))
-    }
-
-    /// The whole photo to make a preview from: the screen-sized copy where there is one,
-    /// otherwise the original.
+    /// The mirror's copy of a photo, where the album is on the card and the copy is of the
+    /// version the page asked for: the one listed as `modified`. `key` is the photo's path as the
+    /// album has it; see [FtpFiles::album_key].
     ///
-    /// Only reached for photos with no preview embedded in them, which on this album is about two
-    /// in five -- and those are exactly the ones that used to cost a full download and a full
-    /// decode. The screen-sized copy is already a quarter of the pixels.
-    fn mirrored_whole(&self, key: &str) -> Option<Bytes> {
-        let album = self.mirror.as_ref()?;
-        let from = |directory: &std::path::Path| -> Option<Bytes> {
-            let file = crate::mirror::mirrored_photo(directory, key)?;
-            let bytes = std::fs::read(file).ok()?;
-            (!bytes.is_empty()).then(|| Bytes::from(bytes))
-        };
-        from(&album.renders).or_else(|| from(&album.photos))
+    /// After an edit, or a change made on the server, the mirror holds the photo as it was until
+    /// its next pass. A preview made from that copy would be kept as the new version's for good.
+    /// Without a modified time there is no version to tell apart, and the copy is all there is.
+    fn mirrored_copy(&self, key: &str, modified: Option<&str>) -> Option<MirroredCopy> {
+        let copy = self.mirror.as_ref()?.copy_of(key)?;
+        let current = modified.is_none_or(|modified| {
+            copy.fingerprint
+                .as_deref()
+                .is_some_and(|fingerprint| ftp_client::is_fingerprint_of(fingerprint, modified))
+        });
+        current.then_some(copy)
     }
+}
+
+/// The first `max_bytes` of a mirrored photo
+fn head_of(copy: &MirroredCopy, max_bytes: usize) -> Option<Bytes> {
+    let mut head = Vec::new();
+    std::fs::File::open(&copy.photo)
+        .ok()?
+        .take(max_bytes as u64)
+        .read_to_end(&mut head)
+        .ok()?;
+    (!head.is_empty()).then(|| Bytes::from(head))
+}
+
+/// The whole photo to make a preview from: the screen-sized copy where there is one, otherwise the
+/// original.
+///
+/// Only reached for photos with no preview embedded in them, which on this album is about two in
+/// five -- and those are exactly the ones that used to cost a full download and a full decode. The
+/// screen-sized copy is already a quarter of the pixels.
+fn whole_of(copy: &MirroredCopy) -> Option<Bytes> {
+    let from = |file: &std::path::Path| -> Option<Bytes> {
+        let bytes = std::fs::read(file).ok()?;
+        (!bytes.is_empty()).then(|| Bytes::from(bytes))
+    };
+    copy.rendering
+        .as_deref()
+        .and_then(from)
+        .or_else(|| from(&copy.photo))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -387,23 +404,31 @@ fn album<T: FtpTransport>(
              * Reading the beginning of a local file costs nothing and cannot half-fail, where the
              * same thing over FTP needs a partial transfer -- which on this project's own server
              * means an abort that leaves the session unusable. */
-            /* The mirror knows the photo by its path decoded, where the request carries it
-             * encoded. A path that does not resolve is left for the server to refuse. */
-            let album_key = files.album_key(&path).ok();
-            let mirrored_head = || {
-                album_key
-                    .as_deref()
-                    .and_then(|key| state.mirrored_head(key, PREVIEW_HEAD_BYTES))
-            };
-            let mirrored_whole = || {
-                album_key
-                    .as_deref()
-                    .and_then(|key| state.mirrored_whole(key))
+            /* Looked up only once the cache has missed, as it reads the mirror's index. The
+             * mirror knows the photo by its path decoded, where the request carries it encoded;
+             * a path that does not resolve is left for the server to refuse. */
+            let copy = std::cell::OnceCell::new();
+            let copy = || {
+                copy.get_or_init(|| {
+                    files
+                        .album_key(&path)
+                        .ok()
+                        .and_then(|key| state.mirrored_copy(&key, modified.as_deref()))
+                })
+                .as_ref()
             };
             match state.thumbnails.get(
                 &thumbnails::key(&path, modified.as_deref()),
-                || mirrored_head().map_or_else(|| files.read_head(&path, PREVIEW_HEAD_BYTES), Ok),
-                || mirrored_whole().map_or_else(|| files.read(&path), Ok),
+                || {
+                    copy()
+                        .and_then(|copy| head_of(copy, PREVIEW_HEAD_BYTES))
+                        .map_or_else(|| files.read_head(&path, PREVIEW_HEAD_BYTES), Ok)
+                },
+                || {
+                    copy()
+                        .and_then(whole_of)
+                        .map_or_else(|| files.read(&path), Ok)
+                },
             ) {
                 Ok(bytes) => Response::thumbnail(bytes.to_vec()),
                 Err(error) => failed(error),
@@ -1668,7 +1693,7 @@ mod tests {
 
     #[test]
     fn the_photo_on_screen_is_served_from_the_copy_it_was_shown_from() {
-        let directory = a_mirror_holding("shown.jpg");
+        let directory = a_directory_holding("shown.jpg");
         let state = state(MockFtpTransport::new());
         state.frame.state.set_current_photo(Some(CurrentPhoto {
             key: "a.jpg".to_string(),
@@ -1686,7 +1711,7 @@ mod tests {
     /// The screen-sized copy of a PNG keeps the PNG's name but is a JPEG
     #[test]
     fn the_photo_on_screen_is_served_as_what_its_copy_is_rather_than_what_its_name_says() {
-        let directory = a_mirror_holding("screenshot.png");
+        let directory = a_directory_holding("screenshot.png");
         let state = state(MockFtpTransport::new());
         state.frame.state.set_current_photo(Some(CurrentPhoto {
             key: "screenshot.png".to_string(),
@@ -1771,23 +1796,12 @@ mod tests {
     /* Previews made from the mirrored album */
 
     use anyhow::anyhow;
-    use std::{fs, path::Path};
+    use std::{fs, path::PathBuf};
 
-    fn with_mirrored(
-        state: AppState<MockFtpTransport>,
-        photos: &Path,
-    ) -> AppState<MockFtpTransport> {
-        AppState {
-            mirror: Some(crate::mirror::Album {
-                photos: photos.to_path_buf(),
-                /* No screen-sized copies, so previews come from the originals */
-                renders: photos.join("none-here"),
-            }),
-            ..state
-        }
-    }
+    use crate::mirror::Album;
 
-    fn a_mirror_holding(name: &str) -> std::path::PathBuf {
+    /// A directory for this test alone, empty
+    fn scratch_directory() -> PathBuf {
         let directory = std::env::temp_dir().join(format!(
             "syno-photo-frame-web-mirror-{}-{:?}",
             std::process::id(),
@@ -1795,25 +1809,62 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    /// A directory holding a photo called `name`
+    fn a_directory_holding(name: &str) -> PathBuf {
+        let directory = scratch_directory();
         fs::write(directory.join(name), crate::web::thumbnails::TEST_JPEG).unwrap();
         directory
     }
 
-    /// The gallery's whole reason for touching the server was to make previews. With the album on
-    /// the card it does not need to, which is what lets the gallery work while the server is away.
-    #[test]
-    fn a_preview_is_made_from_the_mirrored_album_without_asking_the_server() {
-        let photos = a_mirror_holding("a.jpg");
-        /* A transport that fails anything it is asked, standing in for a server that is not there */
+    /// A mirror on the card holding each of `photos`, given as its key, its fingerprint and its
+    /// bytes, and where it is to clean up
+    fn a_mirror_holding(photos: &[(&str, Option<&str>, &[u8])]) -> (PathBuf, Album) {
+        let directory = scratch_directory();
+        let album = Album::holding(&directory, photos);
+        (directory, album)
+    }
+
+    fn with_mirrored(
+        state: AppState<MockFtpTransport>,
+        album: Album,
+    ) -> AppState<MockFtpTransport> {
+        AppState {
+            mirror: Some(album),
+            ..state
+        }
+    }
+
+    /// A transport that fails anything it is asked, standing in for a server that is not there
+    fn a_server_that_is_away() -> MockFtpTransport {
         let mut transport = MockFtpTransport::new();
         transport.expect_is_connected().return_const(false);
         transport
             .expect_connect()
             .returning(|_, _| Err(anyhow!("the server is not answering")));
+        transport
+    }
+
+    /// When the photo was listed, as the page puts it in an address
+    const LISTED_IN_AN_ADDRESS: &str = "2025-11-28T10%3A00%3A00%2B00%3A00";
+    /// The fingerprint the mirror keeps for the photo listed then
+    const FINGERPRINT: Option<&str> = Some("2025-11-28T10:00:00+00:00 4096 bytes");
+
+    /// The gallery's whole reason for touching the server was to make previews. With the album on
+    /// the card it does not need to, which is what lets the gallery work while the server is away.
+    #[test]
+    fn a_preview_is_made_from_the_mirrored_album_without_asking_the_server() {
+        let (directory, album) =
+            a_mirror_holding(&[("a.jpg", FINGERPRINT, crate::web::thumbnails::TEST_JPEG)]);
 
         let response = answer(
-            &with_mirrored(state(transport), &photos),
-            &request(Method::Get, "/api/thumbnail?path=a.jpg"),
+            &with_mirrored(state(a_server_that_is_away()), album),
+            &request(
+                Method::Get,
+                &format!("/api/thumbnail?path=a.jpg&modified={LISTED_IN_AN_ADDRESS}"),
+            ),
         );
 
         assert_eq!(
@@ -1822,24 +1873,21 @@ mod tests {
         );
         assert_eq!(response.content_type, "image/jpeg");
         assert!(!response.body.is_empty());
-        let _ = fs::remove_dir_all(&photos);
+        let _ = fs::remove_dir_all(&directory);
     }
 
     /// The page sends the path percent-encoded, slashes and spaces included, and the mirror keeps
     /// the photo under its path as the album has it
     #[test]
     fn a_preview_of_a_photo_in_a_folder_with_a_space_in_its_name_is_made_from_the_mirror() {
-        let photos = a_mirror_holding("unused.jpg");
-        let file = crate::mirror::mirrored_photo(&photos, "summer 2025/beach day.jpg").unwrap();
-        fs::write(file, crate::web::thumbnails::TEST_JPEG).unwrap();
-        let mut transport = MockFtpTransport::new();
-        transport.expect_is_connected().return_const(false);
-        transport
-            .expect_connect()
-            .returning(|_, _| Err(anyhow!("the server is not answering")));
+        let (directory, album) = a_mirror_holding(&[(
+            "summer 2025/beach day.jpg",
+            FINGERPRINT,
+            crate::web::thumbnails::TEST_JPEG,
+        )]);
 
         let response = answer(
-            &with_mirrored(state(transport), &photos),
+            &with_mirrored(state(a_server_that_is_away()), album),
             &request(
                 Method::Get,
                 "/api/thumbnail?path=summer%202025%2Fbeach%20day.jpg",
@@ -1847,7 +1895,7 @@ mod tests {
         );
 
         assert_eq!(response.status, 200, "the photo is on the card");
-        let _ = fs::remove_dir_all(&photos);
+        let _ = fs::remove_dir_all(&directory);
     }
 
     /// About two photos in five on this album carry no embedded preview, so making their preview
@@ -1855,11 +1903,8 @@ mod tests {
     /// the difference between a tile appearing at once and a tile taking a second and a half.
     #[test]
     fn a_preview_is_made_from_the_screen_sized_copy_when_there_is_one() {
-        let photos = a_mirror_holding("a.jpg");
-        let renders = photos.join("renders");
-        fs::create_dir_all(&renders).unwrap();
-        /* Something only the renders directory could have supplied */
-        let marker = {
+        /* Something only the screen-sized copy could have supplied: the original is not a photo */
+        let rendering = {
             let image = crate::img::load_from_memory(crate::web::thumbnails::TEST_JPEG).unwrap();
             let small = crate::img::Framed::resize(&image, image.width() / 2, image.height() / 2);
             let mut bytes = Vec::new();
@@ -1868,23 +1913,17 @@ mod tests {
                 .unwrap();
             bytes
         };
-        fs::write(renders.join("a.jpg"), &marker).unwrap();
+        let (directory, album) = a_mirror_holding(&[("a.jpg", FINGERPRINT, b"not a photo")]);
+        let album = album.with_rendering("a.jpg", &rendering);
 
-        let mut transport = MockFtpTransport::new();
-        transport.expect_is_connected().return_const(false);
-        let state = AppState {
-            mirror: Some(crate::mirror::Album {
-                photos: photos.clone(),
-                renders: renders.clone(),
-            }),
-            ..state(transport)
-        };
-
-        let response = answer(&state, &request(Method::Get, "/api/thumbnail?path=a.jpg"));
+        let response = answer(
+            &with_mirrored(state(a_server_that_is_away()), album),
+            &request(Method::Get, "/api/thumbnail?path=a.jpg"),
+        );
 
         assert_eq!(response.status, 200, "no server was needed");
         assert!(!response.body.is_empty());
-        let _ = fs::remove_dir_all(&photos);
+        let _ = fs::remove_dir_all(&directory);
     }
 
     /* Editing a photo (ADR 0004) */
@@ -2026,11 +2065,11 @@ mod tests {
     #[test]
     fn an_edit_replaces_the_photo_under_its_own_name_and_the_gallery_shows_the_edit() {
         let original = oriented::jpeg(Some(1));
-        let photos = a_mirror_holding("a.jpg");
-        fs::write(photos.join("a.jpg"), &original).unwrap();
         let server = FakeServer::holding("/Photos/a.jpg", &original);
-        let state = with_mirrored(state(server.transport()), &photos);
-        let before = preview(&state, "a.jpg", &server.modified("/Photos/a.jpg"));
+        let listed = server.modified("/Photos/a.jpg");
+        let (photos, album) = a_mirror_holding(&[("a.jpg", Some(&listed), &original)]);
+        let state = with_mirrored(state(server.transport()), album);
+        let before = preview(&state, "a.jpg", &listed);
         assert!(before.width() > before.height(), "the photo starts wide");
 
         let response = answer(
@@ -2055,6 +2094,33 @@ mod tests {
         assert!(
             after.width() < after.height(),
             "the gallery shows it turned"
+        );
+        let _ = fs::remove_dir_all(&photos);
+    }
+
+    /// The edit's preview, made from the edit itself, can be gone by the time the page asks for
+    /// it, as anything in the cache can once it has had to make room. The mirror holds the photo
+    /// as it was until its next pass, so a preview made from there would show the photo unturned,
+    /// and be kept as the edit's preview for good.
+    #[test]
+    fn a_preview_of_a_version_the_mirror_does_not_hold_yet_is_made_from_the_server() {
+        let original = oriented::jpeg(Some(1));
+        let server = FakeServer::holding("/Photos/a.jpg", &original);
+        let listed = server.modified("/Photos/a.jpg");
+        let (photos, album) = a_mirror_holding(&[("a.jpg", Some(&listed), &original)]);
+        let state = with_mirrored(state(server.transport()), album);
+        let response = answer(
+            &state,
+            &request(Method::Post, "/api/edit?path=a.jpg&turns=1"),
+        );
+        assert_eq!(response.status, 200, "{:?}", body(&response));
+
+        state.thumbnails.forget("a.jpg");
+        let after = preview(&state, "a.jpg", &server.modified("/Photos/a.jpg"));
+
+        assert!(
+            after.width() < after.height(),
+            "the preview is of the edit, not of the copy on the card"
         );
         let _ = fs::remove_dir_all(&photos);
     }
@@ -2103,7 +2169,8 @@ mod tests {
     /// A photo the mirror has not got yet still has to get a preview, the old way.
     #[test]
     fn a_photo_that_is_not_mirrored_still_falls_back_to_the_server() {
-        let photos = a_mirror_holding("a.jpg");
+        let (photos, album) =
+            a_mirror_holding(&[("a.jpg", FINGERPRINT, crate::web::thumbnails::TEST_JPEG)]);
         let mut transport = MockFtpTransport::new();
         transport.expect_is_connected().return_const(true);
         transport
@@ -2114,7 +2181,7 @@ mod tests {
             .return_once(|_| Ok(Bytes::from_static(crate::web::thumbnails::TEST_JPEG)));
 
         let response = answer(
-            &with_mirrored(state(transport), &photos),
+            &with_mirrored(state(transport), album),
             &request(Method::Get, "/api/thumbnail?path=not-mirrored.jpg"),
         );
 
