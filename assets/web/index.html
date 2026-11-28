@@ -398,7 +398,8 @@
     left: var(--gutter);
     right: var(--gutter);
     bottom: calc(1rem + env(safe-area-inset-bottom));
-    z-index: 4;
+    /* Above the viewer and the editor, whose failures it reports too */
+    z-index: 7;
     max-width: 30rem;
     margin: 0 auto;
     padding: .75rem 1rem;
@@ -454,6 +455,78 @@
     #viewer .button .label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
     #viewer .button { padding: 0 .75rem; }
   }
+
+  /* The editor, over the viewer it was opened from and dark for the same reason */
+
+  #editor {
+    position: fixed;
+    inset: 0;
+    z-index: 6;
+    display: flex;
+    flex-direction: column;
+    background: #000;
+    color: #e7e9ee;
+  }
+  #editor .bar {
+    display: flex;
+    align-items: center;
+    gap: .5rem;
+    padding: calc(.5rem + env(safe-area-inset-top)) var(--gutter) .5rem;
+  }
+  #editor .bar .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #editor .button { background: rgba(255, 255, 255, .1); border-color: transparent; color: inherit; }
+  #editor .button.primary { background: var(--accent); color: var(--on-accent); }
+  /* Dragging on the photo moves the crop, never the page */
+  #editor .stage {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    place-items: center;
+    margin: .5rem var(--gutter);
+    touch-action: none;
+  }
+  #editor .frame { position: relative; }
+  #editor canvas { display: block; }
+  /* What is cut away is dimmed by the shadow of a window the size of the crop, clipped to the
+     photo. The crop itself is a layer of its own above it, so that its handles are not clipped. */
+  #editor .shade { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+  #editor .window { position: absolute; box-shadow: 0 0 0 100vmax rgba(0, 0, 0, .6); }
+  #editor .crop {
+    position: absolute;
+    outline: 2px solid #fff;
+    outline-offset: -1px;
+    cursor: move;
+    touch-action: none;
+  }
+  /* The whole corner is the handle, so a thumb finds it; the visible dot is smaller */
+  #editor .handle {
+    position: absolute;
+    width: 2.75rem;
+    height: 2.75rem;
+    display: grid;
+    place-items: center;
+  }
+  #editor .handle::after {
+    content: "";
+    width: .9rem;
+    height: .9rem;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 0 .25rem rgba(0, 0, 0, .6);
+  }
+  #editor .handle[data-corner="nw"] { left: -1.375rem; top: -1.375rem; cursor: nwse-resize; }
+  #editor .handle[data-corner="ne"] { right: -1.375rem; top: -1.375rem; cursor: nesw-resize; }
+  #editor .handle[data-corner="sw"] { left: -1.375rem; bottom: -1.375rem; cursor: nesw-resize; }
+  #editor .handle[data-corner="se"] { right: -1.375rem; bottom: -1.375rem; cursor: nwse-resize; }
+  #editor .size { margin: 0; text-align: center; font-size: .85rem; color: #949cad; }
+  #editor .tools {
+    justify-content: center;
+    padding: .75rem var(--gutter) calc(.75rem + env(safe-area-inset-bottom));
+  }
+  @media (max-width: 30rem) {
+    #editor .button { padding: 0 .75rem; }
+    #editor .tools .button { flex: 1 1 0; }
+  }
 </style>
 
 <!-- Drawn once, used by reference: inline, so the policy that forbids every other source holds -->
@@ -468,6 +541,12 @@
   <symbol id="icon-pause" viewBox="0 0 24 24"><path d="M9 5v14m6-14v14"/></symbol>
   <symbol id="icon-play" viewBox="0 0 24 24"><path d="M7 5v14l11-7z"/></symbol>
   <symbol id="icon-next" viewBox="0 0 24 24"><path d="m6 5 9 7-9 7zm12 0v14"/></symbol>
+  <symbol id="icon-crop" viewBox="0 0 24 24"><path d="M6 2v14a2 2 0 0 0 2 2h14M2 6h14a2 2 0 0 1 2 2v14"/></symbol>
+  <symbol id="icon-turn-left" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5"/></symbol>
+  <symbol id="icon-turn-right" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5"/></symbol>
+  <symbol id="icon-screen" viewBox="0 0 24 24"><path d="M3 5h18v12H3zm5 16h8m-4-4v4"/></symbol>
+  <symbol id="icon-reset" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5M4 9h11a5 5 0 0 1 0 10h-3"/></symbol>
+  <symbol id="icon-check" viewBox="0 0 24 24"><path d="m5 12 5 5 9-10"/></symbol>
 </svg>
 <template id="icon"><svg class="icon" aria-hidden="true"><use href=""/></svg></template>
 
@@ -557,6 +636,10 @@
     <span class="name"></span>
     <!-- Actions on the photo on screen sit in this group, ahead of Download -->
     <div class="actions">
+      <!-- Only for a JPEG or a PNG, the two formats the frame can edit -->
+      <button class="button" id="viewer-edit" hidden>
+        <svg class="icon" aria-hidden="true"><use href="#icon-crop"/></svg><span class="label">Edit</span>
+      </button>
       <a class="button" id="viewer-download" download>
         <svg class="icon" aria-hidden="true"><use href="#icon-download"/></svg><span class="label">Download</span>
       </a>
@@ -567,6 +650,49 @@
   </div>
   <img alt="">
   <p class="state"></p>
+</div>
+
+<!-- Crops and turns the photo in the viewer. The page only says what it wants; the frame does the
+     work on the original and replaces it on the server under its own name. -->
+<div id="editor" hidden role="dialog" aria-label="Edit photo">
+  <div class="bar">
+    <span class="name"></span>
+    <div class="actions">
+      <button class="button" id="editor-cancel">
+        <svg class="icon" aria-hidden="true"><use href="#icon-close"/></svg>Cancel
+      </button>
+      <button class="button primary" id="editor-save">
+        <svg class="icon" aria-hidden="true"><use href="#icon-check"/></svg>Save
+      </button>
+    </div>
+  </div>
+  <div class="stage">
+    <div class="frame">
+      <canvas></canvas>
+      <div class="shade"><div class="window"></div></div>
+      <div class="crop">
+        <span class="handle" data-corner="nw"></span>
+        <span class="handle" data-corner="ne"></span>
+        <span class="handle" data-corner="sw"></span>
+        <span class="handle" data-corner="se"></span>
+      </div>
+    </div>
+  </div>
+  <p class="size" aria-live="polite"></p>
+  <div class="actions tools">
+    <button class="button" id="editor-left" title="Turn left">
+      <svg class="icon" aria-hidden="true"><use href="#icon-turn-left"/></svg>Left
+    </button>
+    <button class="button" id="editor-right" title="Turn right">
+      <svg class="icon" aria-hidden="true"><use href="#icon-turn-right"/></svg>Right
+    </button>
+    <button class="button" id="editor-fit" title="Crop to the shape of the frame's screen">
+      <svg class="icon" aria-hidden="true"><use href="#icon-screen"/></svg>Fit screen
+    </button>
+    <button class="button" id="editor-reset" title="Undo the turns and the crop">
+      <svg class="icon" aria-hidden="true"><use href="#icon-reset"/></svg>Reset
+    </button>
+  </div>
 </div>
 
 <div id="toast" hidden role="alert"></div>
@@ -614,6 +740,20 @@
     viewerName: document.querySelector('#viewer .name'),
     viewerDownload: document.getElementById('viewer-download'),
     viewerClose: document.getElementById('viewer-close'),
+    viewerEdit: document.getElementById('viewer-edit'),
+    editor: document.getElementById('editor'),
+    editorName: document.querySelector('#editor .name'),
+    editorStage: document.querySelector('#editor .stage'),
+    editorCanvas: document.querySelector('#editor canvas'),
+    editorCrop: document.querySelector('#editor .crop'),
+    editorWindow: document.querySelector('#editor .window'),
+    editorSize: document.querySelector('#editor .size'),
+    editorCancel: document.getElementById('editor-cancel'),
+    editorSave: document.getElementById('editor-save'),
+    editorLeft: document.getElementById('editor-left'),
+    editorRight: document.getElementById('editor-right'),
+    editorFit: document.getElementById('editor-fit'),
+    editorReset: document.getElementById('editor-reset'),
   };
 
   /* Requests */
@@ -1098,6 +1238,13 @@
       !(currentPath !== '' && directories.length === 0 && photos.length === 0);
   }
 
+  /* The parameters that name one version of a photo. An edit keeps the name and changes the
+   * modified time, so with the time in the address the browser fetches the edited photo rather
+   * than the one it kept from before. */
+  function version(path, modified) {
+    return modified ? { path, modified } : { path };
+  }
+
   function tileFor(photo) {
     const path = currentPath === '' ? photo.name : `${currentPath}/${photo.name}`;
 
@@ -1107,7 +1254,7 @@
     image.loading = 'lazy';
     image.decoding = 'async';
     image.alt = photo.name;
-    image.src = url('/api/thumbnail', { path });
+    image.src = url('/api/thumbnail', version(path, photo.modified));
     image.onerror = () => image.classList.add('broken');
 
     const caption = document.createElement('div');
@@ -1124,7 +1271,7 @@
 
     const tile = document.createElement('div');
     tile.className = 'tile';
-    image.onclick = () => openViewer(path, photo.name);
+    image.onclick = () => openViewer(path, photo.name, photo.modified);
     remove.onclick = () => deletePhoto(path, photo.name, tile);
     tile.append(image, caption, remove);
     return tile;
@@ -1133,8 +1280,11 @@
   /* The grid only ever shows 320px previews, so there has to be a way to actually look at a
    * photo. The original bytes are served as they are stored: on a home network that is cheaper
    * than having the frame scale a second size, and it doubles as the download. */
-  function openViewer(path, name) {
-    const source = url('/api/photo', { path });
+  function openViewer(path, name, modified) {
+    const source = url('/api/photo', version(path, modified));
+    viewing = { path, name };
+    el.viewerEdit.hidden = !EDITABLE.test(name);
+    el.viewerEdit.disabled = true;
     /* A full-size photo off a NAS takes seconds, and the frame serves one request at a time, so
      * the wait is real and has to be visible. Without it the viewer is a black rectangle and the
      * obvious reaction -- tapping it -- used to cancel the download. */
@@ -1144,7 +1294,11 @@
     el.viewerDownload.href = source;
     el.viewerDownload.setAttribute('download', name);
     el.viewerImage.alt = name;
-    el.viewerImage.onload = () => { el.viewer.dataset.state = 'loaded'; };
+    el.viewerImage.onload = () => {
+      el.viewer.dataset.state = 'loaded';
+      /* The editor draws this very image, so it can only open once there is one */
+      el.viewerEdit.disabled = false;
+    };
     el.viewerImage.onerror = () => {
       el.viewer.dataset.state = 'failed';
       el.viewerState.textContent = `${name} could not be loaded.`;
@@ -1158,6 +1312,209 @@
     el.viewer.dataset.state = 'loading';
     /* Stops a photo nobody is looking at any more from going on downloading */
     el.viewerImage.removeAttribute('src');
+  }
+
+  /* Editing (ADR 0004). The page collects what is wanted -- quarter turns and a crop rectangle in
+   * the photo as turned, in its own pixels -- and the frame does the work on the original. The
+   * browser shows the photo the way up its orientation says, so these are the same pixels the
+   * frame decodes. */
+
+  const EDITABLE = /\.(jpe?g|png)$/i;
+  /* The smallest a crop may be dragged to, on screen, so its handles stay apart */
+  const SMALLEST_CROP = 48;
+
+  /* The photo in the viewer */
+  let viewing = null;
+  /* What the editor holds: the turns so far, and the crop in pixels of the photo as turned */
+  const editing = { turns: 0, crop: null, scale: 1, drag: null };
+
+  function turnedSize() {
+    const [width, height] = [el.viewerImage.naturalWidth, el.viewerImage.naturalHeight];
+    return editing.turns % 2 === 0 ? [width, height] : [height, width];
+  }
+
+  function wholePhoto() {
+    const [width, height] = turnedSize();
+    return { x: 0, y: 0, width, height };
+  }
+
+  function openEditor() {
+    editing.turns = 0;
+    editing.crop = wholePhoto();
+    el.editorName.textContent = viewing.name;
+    el.editor.hidden = false;
+    layoutEditor();
+  }
+
+  function closeEditor() {
+    el.editor.hidden = true;
+    editing.drag = null;
+  }
+
+  /* Scales the photo as turned to fit the stage and draws it, with the crop over it */
+  function layoutEditor() {
+    if (el.editor.hidden) return;
+    const [width, height] = turnedSize();
+    editing.scale = Math.min(el.editorStage.clientWidth / width,
+      el.editorStage.clientHeight / height);
+    const [shownWidth, shownHeight] = [width * editing.scale, height * editing.scale];
+    const ratio = window.devicePixelRatio || 1;
+    const canvas = el.editorCanvas;
+    canvas.style.width = `${shownWidth}px`;
+    canvas.style.height = `${shownHeight}px`;
+    canvas.width = Math.round(shownWidth * ratio);
+    canvas.height = Math.round(shownHeight * ratio);
+
+    const context = canvas.getContext('2d');
+    const image = el.viewerImage;
+    const [naturalWidth, naturalHeight] = [image.naturalWidth, image.naturalHeight];
+    context.setTransform(ratio * editing.scale, 0, 0, ratio * editing.scale, 0, 0);
+    /* Clockwise, the way the frame turns it */
+    switch (editing.turns) {
+      case 1: context.translate(naturalHeight, 0); context.rotate(Math.PI / 2); break;
+      case 2: context.translate(naturalWidth, naturalHeight); context.rotate(Math.PI); break;
+      case 3: context.translate(0, naturalWidth); context.rotate(-Math.PI / 2); break;
+      default: break;
+    }
+    context.drawImage(image, 0, 0, naturalWidth, naturalHeight);
+    showCrop();
+  }
+
+  function showCrop() {
+    const { x, y, width, height } = editing.crop;
+    for (const { style } of [el.editorCrop, el.editorWindow]) {
+      style.left = `${x * editing.scale}px`;
+      style.top = `${y * editing.scale}px`;
+      style.width = `${width * editing.scale}px`;
+      style.height = `${height * editing.scale}px`;
+    }
+    const rounded = roundedCrop();
+    el.editorSize.textContent = `${rounded.width} × ${rounded.height}`;
+  }
+
+  /* The crop in whole pixels, inside the photo */
+  function roundedCrop() {
+    const [width, height] = turnedSize();
+    const x = Math.min(Math.max(Math.round(editing.crop.x), 0), width - 1);
+    const y = Math.min(Math.max(Math.round(editing.crop.y), 0), height - 1);
+    return {
+      x,
+      y,
+      width: Math.max(Math.min(Math.round(editing.crop.width), width - x), 1),
+      height: Math.max(Math.min(Math.round(editing.crop.height), height - y), 1),
+    };
+  }
+
+  /* A quarter turn, which takes the crop round with the photo */
+  function turn(clockwise) {
+    const [width, height] = turnedSize();
+    const { x, y, width: cropWidth, height: cropHeight } = editing.crop;
+    editing.crop = clockwise
+      ? { x: height - y - cropHeight, y: x, width: cropHeight, height: cropWidth }
+      : { x: y, y: width - x - cropWidth, width: cropHeight, height: cropWidth };
+    editing.turns = (editing.turns + (clockwise ? 1 : 3)) % 4;
+    layoutEditor();
+  }
+
+  /* The largest crop of the screen's shape, in the middle of the photo. Still free to be dragged
+   * afterwards; this is a place to start, not a lock. */
+  function fitScreen() {
+    const screen = lastStatus && lastStatus.screen;
+    if (!screen) return;
+    const [width, height] = turnedSize();
+    const shape = screen.width / screen.height;
+    const [cropWidth, cropHeight] = width / height > shape
+      ? [height * shape, height]
+      : [width, width / shape];
+    editing.crop = {
+      x: (width - cropWidth) / 2, y: (height - cropHeight) / 2,
+      width: cropWidth, height: cropHeight,
+    };
+    showCrop();
+  }
+
+  function resetEdit() {
+    editing.turns = 0;
+    editing.crop = wholePhoto();
+    layoutEditor();
+  }
+
+  const clamp = (value, low, high) => Math.min(Math.max(value, low), high);
+
+  /* Dragging inside the crop moves it; dragging a corner moves that corner */
+  el.editorCrop.addEventListener('pointerdown', (event) => {
+    event.preventDefault();
+    el.editorCrop.setPointerCapture(event.pointerId);
+    editing.drag = {
+      corner: event.target.dataset.corner || '',
+      x: event.clientX,
+      y: event.clientY,
+      from: { ...editing.crop },
+    };
+  });
+  el.editorCrop.addEventListener('pointermove', (event) => {
+    const drag = editing.drag;
+    if (!drag) return;
+    const [width, height] = turnedSize();
+    const dx = (event.clientX - drag.x) / editing.scale;
+    const dy = (event.clientY - drag.y) / editing.scale;
+    const smallest = Math.min(SMALLEST_CROP / editing.scale, width, height);
+    let { x, y, width: cropWidth, height: cropHeight } = drag.from;
+    if (drag.corner === '') {
+      x = clamp(x + dx, 0, width - cropWidth);
+      y = clamp(y + dy, 0, height - cropHeight);
+    }
+    if (drag.corner.includes('w')) {
+      const left = clamp(x + dx, 0, x + cropWidth - smallest);
+      cropWidth += x - left;
+      x = left;
+    }
+    if (drag.corner.includes('e')) cropWidth = clamp(cropWidth + dx, smallest, width - x);
+    if (drag.corner.includes('n')) {
+      const top = clamp(y + dy, 0, y + cropHeight - smallest);
+      cropHeight += y - top;
+      y = top;
+    }
+    if (drag.corner.includes('s')) cropHeight = clamp(cropHeight + dy, smallest, height - y);
+    editing.crop = { x, y, width: cropWidth, height: cropHeight };
+    showCrop();
+  });
+  for (const end of ['pointerup', 'pointercancel']) {
+    el.editorCrop.addEventListener(end, () => { editing.drag = null; });
+  }
+
+  async function saveEdit() {
+    const [width, height] = turnedSize();
+    const crop = roundedCrop();
+    const whole = crop.x === 0 && crop.y === 0 && crop.width === width && crop.height === height;
+    if (editing.turns === 0 && whole) {
+      showError(new Error('Turn or crop the photo first'));
+      return;
+    }
+    if (!confirm("This replaces the photo on the server and can't be undone.")) return;
+    const parameters = { path: viewing.path };
+    if (editing.turns !== 0) parameters.turns = editing.turns;
+    /* A crop of the whole photo is no crop, and would cost a generation of JPEG for nothing */
+    if (!whole) parameters.crop = `${crop.x},${crop.y},${crop.width},${crop.height}`;
+
+    const buttons = el.editor.querySelectorAll('button');
+    buttons.forEach((button) => { button.disabled = true; });
+    el.editorSize.textContent = 'Saving…';
+    try {
+      await request('POST', '/api/edit', parameters);
+      closeEditor();
+      closeViewer();
+      /* Listed again for the new modified time, which is what makes the tile fetch the new
+       * preview; where the folder was scrolled to stays */
+      const scrolled = scrollY;
+      await openFolder(currentPath);
+      scrollTo({ top: scrolled });
+    } catch (error) {
+      showError(error);
+      showCrop();
+    } finally {
+      buttons.forEach((button) => { button.disabled = false; });
+    }
   }
 
   async function openFolder(path) {
@@ -1263,8 +1620,20 @@
     if (event.target === el.viewer || event.target === el.viewerImage) closeViewer();
   };
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && !el.viewer.hidden) closeViewer();
+    if (event.key !== 'Escape') return;
+    /* One layer at a time: the editor sits over the viewer it came from */
+    if (!el.editor.hidden) closeEditor();
+    else if (!el.viewer.hidden) closeViewer();
   });
+
+  el.viewerEdit.onclick = openEditor;
+  el.editorCancel.onclick = closeEditor;
+  el.editorSave.onclick = saveEdit;
+  el.editorLeft.onclick = () => turn(false);
+  el.editorRight.onclick = () => turn(true);
+  el.editorFit.onclick = fitScreen;
+  el.editorReset.onclick = resetEdit;
+  addEventListener('resize', layoutEditor);
 
   /* The frame is asked first, because whether there is an album tab at all depends on it: a
    * Synology or Immich album cannot be browsed or changed from here */

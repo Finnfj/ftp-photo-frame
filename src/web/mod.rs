@@ -6,6 +6,7 @@
 //! [routes] and [files] are plain functions over values and are unit-tested without a socket,
 //! while this module is the part that cannot be.
 
+pub mod edit;
 pub mod files;
 pub mod routes;
 pub mod thumbnails;
@@ -242,6 +243,7 @@ mod tests {
                 user: USER.to_string(),
                 password: PASSWORD.to_string(),
                 bind: address,
+                screen: (1920, 1080),
             },
             files: Some(FtpFiles::new(fake_session(), transport, refresh.clone())),
             thumbnails: Thumbnails::new(1024 * 1024),
@@ -335,6 +337,7 @@ mod tests {
                 user: USER.to_string(),
                 password: PASSWORD.to_string(),
                 bind: "127.0.0.1:8099".parse().unwrap(),
+                screen: (1920, 1080),
             },
             files: Some(FtpFiles::new(fake_session(), transport, Refresh::default())),
             thumbnails: Thumbnails::new(1024 * 1024),
