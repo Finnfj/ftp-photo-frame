@@ -89,13 +89,20 @@ impl Renderer {
 
     /// Identifies what this renderer produces. Stored beside each render so that a frame moved to
     /// a different screen re-renders rather than serving images cut for the old one.
+    ///
+    /// The version goes up whenever renderings already on disk are wrong for any screen: v3 is
+    /// the first that turns photos the way up their orientation says.
     fn signature(&self) -> String {
-        format!("v2-{}-q{}", self.longest_edge, self.quality)
+        format!("v3-{}-q{}", self.longest_edge, self.quality)
     }
 
     /// [None] when the photo is already small enough to decode cheaply, in which case there is
     /// nothing to gain: re-encoding it would cost a generation of quality, and on a photo from a
-    /// messaging app it produced a file *larger* than the original on the real album.
+    /// messaging app it produced a file *larger* than the original on the real album. The original
+    /// is then shown with its orientation tag intact, which the display's decode honours.
+    ///
+    /// The rendering holds upright pixels, turned by the decode, and is written with no
+    /// orientation tag: carrying the original's over would have it turned twice.
     fn render(&self, original: &[u8]) -> Result<Option<Vec<u8>>> {
         let image = crate::img::load_from_memory(original)?;
         let (width, height) = (image.width(), image.height());
@@ -2397,6 +2404,75 @@ mod tests {
             )
             .expect("the photo is still on disk, so it is still served");
         assert!(!served.is_empty());
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /* Orientation */
+
+    use crate::test_helpers::oriented::{self, Corner};
+
+    /// A mirror holding `photo` as a.jpg, before anything has been scaled from it
+    fn mirror_holding(photo: &[u8], directory: &Path) -> Mirror<FakeApiClient> {
+        let mirror = open_with_screen(FakeApiClient::with_album(&["a.jpg"]), directory, (32, 24));
+        mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+        fs::write(mirror.file_for("a.jpg").unwrap(), photo).unwrap();
+        let _ = fs::remove_file(mirror.render_file_for("a.jpg").unwrap());
+        mirror.lock().index.entries.get_mut("a.jpg").unwrap().render = None;
+        mirror
+    }
+
+    fn served(mirror: &Mirror<FakeApiClient>) -> Bytes {
+        let photo = MirroredPhoto {
+            key: "a.jpg".into(),
+        };
+        mirror.get_photo_bytes(&photo, SourceSize::L).unwrap()
+    }
+
+    /// The screen-sized copy is what the frame shows and what Home Assistant is sent, and neither
+    /// would know to turn it. So its pixels are upright, and it says nothing about orientation:
+    /// a tag carried over would turn it a second time wherever the tag is honoured.
+    #[test]
+    fn a_copy_scaled_from_a_tagged_photo_is_upright_and_untagged() {
+        let directory = temporary_directory("oriented-render");
+        let mirror = mirror_holding(&oriented::jpeg(Some(6)), &directory);
+
+        while mirror.work_while_idle() {}
+
+        let copy = served(&mirror);
+        let pixels = oriented::as_stored(&copy);
+        assert_eq!(
+            (pixels.width(), pixels.height()),
+            (16, 32),
+            "scaled to the screen's longest edge, and the pixels themselves standing up as 6 says"
+        );
+        assert_eq!(oriented::red_corner(&pixels), Corner::TopRight);
+        assert_eq!(
+            oriented::tag_of(&copy),
+            image::metadata::Orientation::NoTransforms,
+            "a copy of turned pixels must not say to turn it again"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// Every copy scaled before orientation was honoured holds the pixels the wrong way round, and
+    /// would be served as it is for as long as the photo does not change. Each has to be made again.
+    #[test]
+    fn a_copy_scaled_before_orientation_was_honoured_is_scaled_again() {
+        let directory = temporary_directory("stale-orientation");
+        let mirror = mirror_holding(&oriented::jpeg(Some(6)), &directory);
+        /* What the previous renderer left behind for this screen: the stored pixels, unturned */
+        store(
+            &mirror.render_file_for("a.jpg").unwrap(),
+            &oriented::jpeg(None),
+        )
+        .unwrap();
+        mirror.lock().index.entries.get_mut("a.jpg").unwrap().render = Some("v2-32-q90".into());
+
+        while mirror.work_while_idle() {}
+
+        let pixels = oriented::as_stored(&served(&mirror));
+        assert_eq!((pixels.width(), pixels.height()), (16, 32));
+        assert_eq!(oriented::red_corner(&pixels), Corner::TopRight);
         let _ = fs::remove_dir_all(&directory);
     }
 

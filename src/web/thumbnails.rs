@@ -53,7 +53,7 @@ impl Thumbnails {
     /// be fetched whole, about a second apiece; paying that once rather than once per restart is
     /// the whole point.
     pub fn with_disk_cache(mut self, directory: PathBuf, budget: u64) -> Self {
-        let disk = DiskCache::new(directory, budget);
+        let disk = DiskCache::new(current_version(&directory), budget);
         disk.prune();
         self.disk = Some(disk);
         self
@@ -147,6 +147,34 @@ const ESCAPED_IN_FILE_NAMES: &percent_encoding::AsciiSet =
 /// A file name longer than this is refused by some filesystems, and a photo buried that deep is
 /// not worth special handling: it is cached in memory like everything else, just not on disk.
 const LONGEST_FILE_NAME: usize = 200;
+
+/// The subdirectory previews are kept in, raised whenever the previews already kept are wrong. v2
+/// is the first made from upright screen-sized copies; the first version kept its previews at the
+/// top of the cache directory.
+const DISK_CACHE_VERSION: &str = "v2";
+
+/// Where this version keeps its previews under `directory`, having thrown away what any other
+/// version kept there. Best-effort like everything else on disk: what cannot be removed is merely
+/// never read.
+fn current_version(directory: &Path) -> PathBuf {
+    let current = directory.join(DISK_CACHE_VERSION);
+    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path == current && path.is_dir() {
+            continue;
+        }
+        let removed = if path.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        match removed {
+            Ok(()) => log::debug!("Dropped {}, kept by another version", path.display()),
+            Err(error) => log::debug!("Could not drop {}: {error}", path.display()),
+        }
+    }
+    current
+}
 
 /// How many writes go by before the directory is measured again. Pruning reads the whole
 /// directory, which is cheap but not free, and the budget is a limit rather than a promise.
@@ -383,12 +411,13 @@ fn render(photo: &[u8]) -> Result<Vec<u8>> {
         .read_from_container(&mut Cursor::new(photo))
         .ok();
 
-    let image = match exif.as_ref().and_then(usable_preview) {
+    let image = match exif.as_ref().and_then(upright_preview) {
         /* Free next to decoding the photo itself, which on a Pi costs a second or more */
         Some(image) => image,
-        None => decode(photo)?,
+        /* Decoding turns the photo already, so its tag must not be applied a second time */
+        None => img::load_from_memory(photo)?,
     };
-    encode(image, exif.as_ref())
+    encode(image)
 }
 
 /// The thumbnail built from the preview the camera embedded, or [None] when the bytes given do not
@@ -401,8 +430,15 @@ fn render_embedded(photo: &[u8]) -> Option<Vec<u8>> {
     let exif = exif::Reader::new()
         .read_from_container(&mut Cursor::new(photo))
         .ok()?;
-    let image = usable_preview(&exif)?;
-    encode(image, Some(&exif)).ok()
+    encode(upright_preview(&exif)?).ok()
+}
+
+/// The embedded preview, turned the way up the photo's orientation says. The preview holds the
+/// sensor's pixels like the photo does, and no tag of its own, so the photo's tag is what turns
+/// it.
+fn upright_preview(exif: &exif::Exif) -> Option<DynamicImage> {
+    /* Turned after scaling down, so that the rotation works on the smaller image */
+    usable_preview(exif).map(|preview| orient(fit(preview), orientation(exif)))
 }
 
 /// The embedded preview, decoded, if there is one and it is not too small to be worth using
@@ -418,19 +454,15 @@ fn usable_preview(exif: &exif::Exif) -> Option<DynamicImage> {
     }
 }
 
-fn encode(image: DynamicImage, exif: Option<&exif::Exif>) -> Result<Vec<u8>> {
-    /* Applied after scaling down, so that the rotation works on the smaller image */
-    let image = orient(fit(image), exif.map_or(1, orientation));
-
+/// The preview's bytes, from pixels that are already upright. Written with no orientation tag, so
+/// the browser shows them as they are.
+fn encode(image: DynamicImage) -> Result<Vec<u8>> {
+    let image = fit(image);
     let mut thumbnail = vec![];
     JpegEncoder::new_with_quality(&mut thumbnail, JPEG_QUALITY)
         /* JPEG has no alpha channel, and a PNG screenshot in the album would otherwise fail here */
         .encode_image(&image.to_rgb8())?;
     Ok(thumbnail)
-}
-
-fn decode(photo: &[u8]) -> Result<DynamicImage> {
-    img::load_from_memory(photo)
 }
 
 /// The preview a camera or phone stored in the file, if it left one
@@ -446,8 +478,9 @@ fn integer(field: &exif::Field) -> Option<usize> {
     field.value.get_uint(0).map(|value| value as usize)
 }
 
-/// How the photo has to be turned to be the right way up. `image` does not do this by itself, and
-/// a grid of forty tiles is where a photo lying on its side is impossible to miss.
+/// How the photo has to be turned to be the right way up. Decoding the photo applies this by
+/// itself, but an embedded preview is decoded from bytes that do not carry it, and a grid of forty
+/// tiles is where a photo lying on its side is impossible to miss.
 fn orientation(exif: &exif::Exif) -> u16 {
     exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
         .and_then(|field| field.value.get_uint(0))
@@ -556,6 +589,58 @@ mod tests {
 
             assert_eq!((image.width(), image.height()), (40, 20));
         }
+    }
+
+    /* Orientation */
+
+    use crate::test_helpers::oriented::{self, Corner};
+
+    /// A photo with no embedded preview whose screen-sized copy has not been made yet: the preview
+    /// is made from the original, whose tag has to turn it once and only once.
+    #[test]
+    fn a_preview_made_from_a_tagged_photo_is_turned_once() {
+        let photo = Bytes::from(oriented::jpeg(Some(6)));
+        let thumbnails = Thumbnails::new(1024 * 1024);
+
+        let preview = thumbnails
+            .get("a.jpg", || Ok(photo.clone()), || Ok(photo.clone()))
+            .unwrap();
+
+        let image = decoded(&preview);
+        assert_eq!(
+            (image.width(), image.height()),
+            (oriented::SENSOR.1, oriented::SENSOR.0),
+            "6 means the camera was held sideways, so the preview stands up"
+        );
+        assert_eq!(oriented::red_corner(&image), Corner::TopRight);
+    }
+
+    /// The screen-sized copy is already upright and carries no tag, while the start of the
+    /// original, read for an embedded preview, still says 6. Taking the tag from there would turn
+    /// the copy a second time.
+    #[test]
+    fn a_preview_made_from_the_upright_screen_sized_copy_is_not_turned_again() {
+        let original = Bytes::from(oriented::jpeg(Some(6)));
+        let copy = {
+            let upright = img::load_from_memory(&original).unwrap();
+            let mut bytes = vec![];
+            JpegEncoder::new_with_quality(&mut bytes, 90)
+                .encode_image(&upright.to_rgb8())
+                .unwrap();
+            Bytes::from(bytes)
+        };
+        let thumbnails = Thumbnails::new(1024 * 1024);
+
+        let preview = thumbnails
+            .get("a.jpg", || Ok(original.clone()), || Ok(copy.clone()))
+            .unwrap();
+
+        let image = decoded(&preview);
+        assert_eq!(
+            (image.width(), image.height()),
+            (oriented::SENSOR.1, oriented::SENSOR.0)
+        );
+        assert_eq!(oriented::red_corner(&image), Corner::TopRight);
     }
 
     /* Cache */
@@ -802,11 +887,11 @@ mod tests {
     #[test]
     fn an_empty_cache_entry_is_rendered_again_rather_than_served() {
         let directory = temporary_directory("empty-entry");
-        let disk = DiskCache::new(directory.clone(), 1024 * 1024);
+        let disk = DiskCache::new(directory.join(DISK_CACHE_VERSION), 1024 * 1024);
         let file = disk
             .file_for("holiday/a.jpg")
             .expect("the key fits in a file name");
-        fs::create_dir_all(&directory).unwrap();
+        fs::create_dir_all(directory.join(DISK_CACHE_VERSION)).unwrap();
         fs::write(&file, b"").expect("an empty entry is what a power cut can leave behind");
 
         let thumbnails =
@@ -884,6 +969,34 @@ mod tests {
         let _ = fs::remove_dir_all(&directory);
     }
 
+    /// Previews kept before orientation was honoured everywhere were made from screen-sized copies
+    /// whose pixels were the wrong way round, and a kept preview is served for as long as the photo
+    /// does not change. They have to be made again, once, and not left lying about.
+    #[test]
+    fn a_thumbnail_kept_by_an_earlier_version_is_made_again() {
+        let directory = temporary_directory("earlier-version");
+        /* Where the first version kept a preview: named after the photo, at the top */
+        let earlier = directory.join("holiday%2Fa.jpg");
+        fs::write(&earlier, b"a preview the wrong way round").unwrap();
+
+        let thumbnails =
+            Thumbnails::new(1024 * 1024).with_disk_cache(directory.clone(), 1024 * 1024);
+        let loads = AtomicUsize::new(0);
+        let count = || {
+            loads.fetch_add(1, Ordering::Relaxed);
+            Ok(Bytes::from_static(TEST_JPEG))
+        };
+        let thumbnail = thumbnails.get("holiday/a.jpg", count, count).unwrap();
+
+        assert_ne!(&thumbnail[..], b"a preview the wrong way round");
+        assert!(loads.load(Ordering::Relaxed) > 0, "it had to be made again");
+        assert!(
+            !earlier.exists(),
+            "what the earlier version kept is rubbish, and should be gone"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
     /// The reason the disk cache exists: a frame restarts, and the photos that have to be fetched
     /// whole cost about a second each. Paying that once rather than once per restart is the point.
     #[test]
@@ -923,12 +1036,13 @@ mod tests {
             Thumbnails::new(1024 * 1024).with_disk_cache(directory.clone(), 1024 * 1024);
         let load = || Ok(Bytes::from_static(TEST_JPEG));
         thumbnails.get("a.jpg", load, load).unwrap();
-        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        let kept = directory.join(DISK_CACHE_VERSION);
+        assert_eq!(fs::read_dir(&kept).unwrap().count(), 1);
 
         thumbnails.forget("a.jpg");
 
         assert_eq!(
-            fs::read_dir(&directory).unwrap().count(),
+            fs::read_dir(&kept).unwrap().count(),
             0,
             "a deleted photo must not leave a preview behind to be served for the next one that
              takes its name"
@@ -948,7 +1062,7 @@ mod tests {
 
         thumbnails.forget_under("summer");
 
-        let left: Vec<String> = fs::read_dir(&directory)
+        let left: Vec<String> = fs::read_dir(directory.join(DISK_CACHE_VERSION))
             .unwrap()
             .flatten()
             .filter_map(|entry| DiskCache::key_of(&entry.path()))
