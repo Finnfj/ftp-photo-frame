@@ -119,6 +119,11 @@ impl Renderer {
 pub struct Policy {
     /// How long between listings of the album
     pub sync_interval: Duration,
+    /// How long to wait after a failed listing before the first retry. Doubled after every
+    /// further failure, up to `longest_retry`.
+    pub first_retry: Duration,
+    /// The longest a server that is away goes without being asked again
+    pub longest_retry: Duration,
     /// How long one call may spend downloading before it returns and lets the slideshow breathe
     pub budget: Duration,
     /// How long one slice of filling may take while the frame is idle. Shorter than `budget`
@@ -131,10 +136,11 @@ pub struct Policy {
     pub missing_days_before_forgetting: i64,
     /// A listing losing more than this fraction of the album at once is not believed
     pub bulk_disappearance: f64,
-    /// Consecutive failures before a photo is only retried occasionally
+    /// Consecutive failed passes before a photo is only retried occasionally
     pub failures_before_quarantine: u32,
-    /// How long a quarantined photo is left alone
-    pub quarantine_for: chrono::Duration,
+    /// How long a quarantined photo is left alone, on the monotonic clock: a broken file on the
+    /// server is no less broken while the wall clock is untrusted
+    pub quarantine_for: Duration,
     /// The share of the free space the mirror may occupy, as a blast radius rather than a budget
     pub free_space_share: f64,
 }
@@ -143,13 +149,15 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             sync_interval: Duration::from_secs(6 * 60 * 60),
+            first_retry: Duration::from_secs(60),
+            longest_retry: Duration::from_secs(30 * 60),
             budget: Duration::from_secs(30),
             idle_slice: Duration::from_secs(5),
             missing_listings_before_forgetting: 2,
             missing_days_before_forgetting: 3,
             bulk_disappearance: 0.25,
             failures_before_quarantine: 3,
-            quarantine_for: chrono::Duration::days(1),
+            quarantine_for: Duration::from_secs(24 * 60 * 60),
             free_space_share: 0.5,
         }
     }
@@ -172,10 +180,6 @@ struct Entry {
     missing_listings: u32,
     /// When it first went missing, on a clock that was trusted at the time
     first_missing: Option<DateTime<Utc>>,
-    /// Consecutive failures to download or verify
-    failures: u32,
-    /// When it was quarantined, if it is
-    quarantined_at: Option<DateTime<Utc>>,
     /// The signature of the display-ready rendering kept for this photo, when there is one.
     /// A different signature means the screen changed and the rendering is cut for the wrong one.
     #[serde(default)]
@@ -185,20 +189,30 @@ struct Entry {
 #[derive(Default, Deserialize, Serialize)]
 struct Index {
     entries: BTreeMap<String, Entry>,
+    /// Photos that could not be mirrored, kept apart from `entries` because an entry is the
+    /// record of a copy and these have none -- or have one that a newer version failed to replace.
+    #[serde(default)]
+    failures: BTreeMap<String, Failure>,
 }
 
 impl Index {
     /// Photos the mirror actually holds.
     ///
-    /// An entry is what is *known* about a photo, which includes knowing that it has failed to
-    /// download three times running. Only an entry with bytes behind it is a photo the frame can
-    /// show, and conflating the two is how a frame ends up offering a photo that never arrived.
+    /// Every entry is written for a verified copy, and an empty file is never adopted, so the
+    /// filter should never bite. It stays because offering a photo that never arrived is exactly
+    /// the fault it would let through, and because indexes written before failures moved out of
+    /// `entries` held bytes-less entries for them.
     fn held(&self) -> impl Iterator<Item = (&String, &Entry)> {
         self.entries.iter().filter(|(_, entry)| entry.bytes > 0)
     }
 
     fn holds(&self, key: &str) -> bool {
         self.entries.get(key).is_some_and(|entry| entry.bytes > 0)
+    }
+
+    /// What the mirrored photos occupy on the card
+    fn bytes(&self) -> u64 {
+        self.entries.values().map(|entry| entry.bytes).sum()
     }
 }
 
@@ -239,6 +253,21 @@ pub struct MirrorStatus {
     pub out_of_space: bool,
 }
 
+/// A photo that could not be mirrored
+#[derive(Default, Deserialize, Serialize)]
+struct Failure {
+    /// Consecutive passes in which it failed
+    count: u32,
+    /// The listing's facts when it last failed. Different facts mean a different file, which
+    /// deserves a fresh start rather than the old one's quarantine.
+    fingerprint: Option<String>,
+    /// When the quarantine started, on the monotonic clock: a broken file is no less broken while
+    /// the wall clock is untrusted. Meaningless across a restart, so not saved; a quarantined photo
+    /// starts its wait again when the frame does.
+    #[serde(skip)]
+    quarantined_at: Option<Instant>,
+}
+
 struct State<P> {
     index: Index,
     /// The last successful listing, kept so that filling can continue after the listing that
@@ -250,9 +279,73 @@ struct State<P> {
     order: Vec<String>,
     last_listing: Option<Instant>,
     last_sync: Option<Instant>,
+    /// How long to leave a server alone that has just failed a listing or a download
+    server: Backoff,
+    /// Photos that failed since the last listing. Each is tried once per pass: three failures in
+    /// a row within one pass say nothing three passes would not, and they hold up every photo
+    /// behind it in the listing.
+    failed_this_pass: std::collections::BTreeSet<String>,
     bulk_guard_tripped: bool,
     out_of_space: bool,
 }
+
+/// Leaves a server alone for a while after it has failed, for longer the more often it fails.
+///
+/// Politeness towards a server that is already in trouble: the fetcher asks for idle work several
+/// times a second, and the NAS this was written for stops answering precisely when somebody else is
+/// busy with it.
+#[derive(Default)]
+struct Backoff {
+    /// Failures in a row
+    failures: u32,
+    last_failure: Option<Instant>,
+}
+
+impl Backoff {
+    /// Records a failure, and answers how long the server is now left alone
+    fn failed(&mut self, policy: &Policy) -> Duration {
+        self.failures = self.failures.saturating_add(1);
+        self.last_failure = Some(Instant::now());
+        self.wait(policy)
+    }
+
+    fn resting(&self, policy: &Policy) -> bool {
+        self.last_failure
+            .is_some_and(|at| Instant::now() - at < self.wait(policy))
+    }
+
+    /// Exponential so that an outage of minutes is noticed quickly, capped so that an outage of
+    /// days is noticed within the cap.
+    fn wait(&self, policy: &Policy) -> Duration {
+        let doublings = self.failures.saturating_sub(1).min(16);
+        policy
+            .first_retry
+            .saturating_mul(1 << doublings)
+            .min(policy.longest_retry)
+    }
+}
+
+/// The server failed while the mirror was downloading from it
+#[derive(Debug)]
+struct ServerTrouble;
+
+impl std::fmt::Display for ServerTrouble {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the server failed the download")
+    }
+}
+
+/// Keeping a photo would take the mirror past its share of the card
+#[derive(Debug)]
+struct OutOfRoom;
+
+impl std::fmt::Display for OutOfRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the mirror has no room left for it")
+    }
+}
+
+impl std::error::Error for OutOfRoom {}
 
 /// A local copy of the album that answers as though it were the backend
 pub struct Mirror<A: ApiClient> {
@@ -301,14 +394,19 @@ impl<A: ApiClient> Mirror<A> {
             }
             Index::default()
         });
-        let index = adopt_unknown_files(index, &photos);
+        let mut index = adopt_unknown_files(index, &photos);
+        for failure in index.failures.values_mut() {
+            if failure.count >= policy.failures_before_quarantine {
+                failure.quarantined_at = Some(Instant::now());
+            }
+        }
         log::info!(
             "Mirroring the album in {} ({} photos already here)",
             directory.display(),
             index.entries.len()
         );
 
-        let cap = free_space(&photos).map(|free| (free as f64 * policy.free_space_share) as u64);
+        let cap = free_space(&photos).map(|free| cap(free, index.bytes(), &policy));
         Ok(Self {
             inner,
             photos,
@@ -325,6 +423,8 @@ impl<A: ApiClient> Mirror<A> {
                 order: Vec::new(),
                 last_listing: None,
                 last_sync: None,
+                server: Backoff::default(),
+                failed_this_pass: std::collections::BTreeSet::new(),
                 bulk_guard_tripped: false,
                 out_of_space: false,
             }),
@@ -350,6 +450,15 @@ impl<A: ApiClient> Mirror<A> {
         self
     }
 
+    /// Replaces the free space measured on the card at startup, for tests that need to run out
+    /// of it.
+    #[cfg(test)]
+    fn with_free_space(mut self, bytes: u64) -> Self {
+        let held = self.lock().index.bytes();
+        self.cap = Some(cap(bytes, held, &self.policy));
+        self
+    }
+
     pub fn status(&self) -> MirrorStatus {
         let state = self.lock();
         MirrorStatus {
@@ -360,12 +469,12 @@ impl<A: ApiClient> Mirror<A> {
                 .filter(|(_, entry)| entry.render.is_some())
                 .count(),
             listed: (!state.order.is_empty()).then(|| state.order.len()),
-            bytes: state.index.entries.values().map(|entry| entry.bytes).sum(),
+            bytes: state.index.bytes(),
             quarantined: state
                 .index
-                .entries
+                .failures
                 .values()
-                .filter(|entry| entry.quarantined_at.is_some())
+                .filter(|failure| failure.quarantined_at.is_some())
                 .count(),
             last_sync_seconds_ago: state.last_sync.map(|at| (Instant::now() - at).as_secs()),
             bulk_guard_tripped: state.bulk_guard_tripped,
@@ -386,17 +495,33 @@ impl<A: ApiClient> Mirror<A> {
     /// Lists the album if a listing is due, then spends up to the budget downloading what is
     /// missing. Every failure here is survivable: the mirror simply stays as it was.
     fn sync(&self, sort_by: SortBy) {
-        if self.listing_is_due() {
-            match self.inner.get_photo_metadata(sort_by) {
-                Ok(listing) => self.accept_listing(listing),
-                /* A failed listing must never be read as an empty album. This is the invariant the
-                 * whole deletion policy rests on, and it belongs to the backend: it returns an
-                 * error rather than a short list. Nothing is forgotten on this path. */
-                Err(error) => log::warn!("Could not list the album: {error:#}"),
-            }
-        }
+        let _ = self.list_if_due(sort_by);
         let _ = self.fill(self.policy.budget);
         self.report();
+    }
+
+    /// Lists the album if a listing is due, and answers whether one succeeded.
+    fn list_if_due(&self, sort_by: SortBy) -> bool {
+        if !self.listing_is_due() {
+            return false;
+        }
+        match self.inner.get_photo_metadata(sort_by) {
+            Ok(listing) => {
+                self.accept_listing(listing);
+                true
+            }
+            /* A failed listing must never be read as an empty album. This is the invariant the
+             * whole deletion policy rests on, and it belongs to the backend: it returns an error
+             * rather than a short list. Nothing is forgotten on this path. */
+            Err(error) => {
+                let wait = self.lock().server.failed(&self.policy);
+                log::warn!(
+                    "Could not list the album, retrying in {} s: {error:#}",
+                    wait.as_secs()
+                );
+                false
+            }
+        }
     }
 
     /// Keeps filling while the frame has nothing else to do.
@@ -406,13 +531,7 @@ impl<A: ApiClient> Mirror<A> {
     /// A frame nobody was watching simply stopped mirroring, which is exactly backwards: those are
     /// the hours when there is nothing to interrupt.
     fn work_while_idle(&self) -> bool {
-        let mut did_something = false;
-        if self.listing_is_due()
-            && let Ok(listing) = self.inner.get_photo_metadata(SortBy::TakenTime)
-        {
-            self.accept_listing(listing);
-            did_something = true;
-        }
+        let did_something = self.list_if_due(SortBy::TakenTime);
         let filled = self.fill(self.policy.idle_slice);
         self.report();
         did_something || filled
@@ -437,6 +556,9 @@ impl<A: ApiClient> Mirror<A> {
 
     fn listing_is_due(&self) -> bool {
         let state = self.lock();
+        if state.server.resting(&self.policy) {
+            return false;
+        }
         state
             .last_listing
             .is_none_or(|at| (Instant::now() - at) >= self.policy.sync_interval)
@@ -473,6 +595,11 @@ impl<A: ApiClient> Mirror<A> {
         } else {
             self.forget_what_is_gone(&mut state, &listed);
         }
+        /* A photo that has left the album takes its record of failing with it */
+        state
+            .index
+            .failures
+            .retain(|key, _| listed.contains(key.as_str()));
 
         /* Only photos actually on disk have entries: an entry is the record of a copy, not of
          * a sighting. Inventing one here would make the mirror claim a photo it does not have. */
@@ -486,6 +613,9 @@ impl<A: ApiClient> Mirror<A> {
         state.listing = listing.into_iter().map(Arc::new).collect();
         state.last_listing = Some(Instant::now());
         state.last_sync = Some(Instant::now());
+        state.server = Backoff::default();
+        state.out_of_space = false;
+        state.failed_this_pass.clear();
     }
 
     /// Removes the copies of photos that have been absent long enough to believe they are gone.
@@ -532,30 +662,55 @@ impl<A: ApiClient> Mirror<A> {
     /// Downloads what is missing or stale, for as long as the budget allows.
     fn fill(&self, budget: Duration) -> bool {
         let deadline = Instant::now() + budget;
+        /* A frame with nothing mirrored has nothing on screen, so the first photo to land ends
+         * the slice and goes to the display. The rest follows while it is being looked at. */
+        let cold = self.lock().index.held().next().is_none();
         let mut wrote_anything = false;
+        let mut failed_anything = false;
         loop {
+            if cold && wrote_anything {
+                break;
+            }
             if Instant::now() >= deadline {
                 break;
+            }
+            {
+                let state = self.lock();
+                if state.out_of_space || state.server.resting(&self.policy) {
+                    break;
+                }
             }
             let Some((photo, fact)) = self.next_to_fetch() else {
                 break;
             };
-            if self.out_of_room() {
-                let mut state = self.lock();
-                if !state.out_of_space {
+            match self.fetch_and_store(photo.as_ref(), &fact) {
+                Ok(()) => wrote_anything = true,
+                /* Not the photo's fault, so not counted against it. The pass ends here and the
+                 * next listing tries again, in case something has left the album since. */
+                Err(error) if error.downcast_ref::<OutOfRoom>().is_some() => {
                     log::error!(
                         "The mirror has reached its share of the free space and has stopped \
                          downloading. Photos already here are unaffected."
                     );
+                    self.lock().out_of_space = true;
                 }
-                state.out_of_space = true;
-                break;
-            }
-            match self.fetch_and_store(photo.as_ref(), &fact) {
-                Ok(()) => wrote_anything = true,
+                /* The server answered the listing and then failed. Every photo left in the pass
+                 * would fail the same way, so the pass waits as a failed listing would. It still
+                 * counts against the photo, but at most once per pass. */
+                Err(error) if error.downcast_ref::<ServerTrouble>().is_some() => {
+                    self.record_failure(&fact);
+                    failed_anything = true;
+                    let wait = self.lock().server.failed(&self.policy);
+                    log::warn!(
+                        "Could not download {}, leaving the server alone for {} s: {error:#}",
+                        fact.key,
+                        wait.as_secs()
+                    );
+                }
                 Err(error) => {
                     log::warn!("Could not mirror {}: {error:#}", fact.key);
-                    self.record_failure(&fact.key);
+                    self.record_failure(&fact);
+                    failed_anything = true;
                 }
             }
         }
@@ -566,12 +721,16 @@ impl<A: ApiClient> Mirror<A> {
             sync_directory(&self.photos);
         }
         /* Rendering is the other half of the work, and the half that matters most to the display.
-         * It costs no network at all, so it carries on when the server is away. */
-        let rendered_anything = self.render_outstanding(deadline);
+         * It costs no network at all, so it carries on when the server is away.
+         *
+         * Except on a cold start, where the one photo that has landed is wanted on screen now:
+         * scaling it first would cost seconds, and the original serves until the next slice. */
+        let rendered_anything = !(cold && wrote_anything) && self.render_outstanding(deadline);
         if rendered_anything {
             sync_directory(&self.renders);
         }
-        if wrote_anything || rendered_anything {
+        /* Failures are saved too, so that a quarantine outlasts a frame switched off every day */
+        if wrote_anything || rendered_anything || failed_anything {
             self.save_index();
         }
         wrote_anything || rendered_anything
@@ -655,19 +814,21 @@ impl<A: ApiClient> Mirror<A> {
 
     /// The next photo worth fetching, in listing order, or [None] when the mirror is up to date.
     fn next_to_fetch(&self) -> Option<(Arc<A::Photo>, PhotoFacts)> {
-        let now = (self.clock)();
         let state = self.lock();
         for (position, key) in state.order.iter().enumerate() {
-            let entry = state.index.entries.get(key);
-            if let Some(entry) = entry
-                && let Some(quarantined_at) = entry.quarantined_at
-                && let Some(now) = now
-                && now - quarantined_at < self.policy.quarantine_for
-            {
+            if state.failed_this_pass.contains(key) {
                 continue;
             }
             let photo = state.listing.get(position)?;
             let fact = self.inner.photo_facts(photo);
+            if let Some(failure) = state.index.failures.get(key)
+                && failure.fingerprint == fact.fingerprint
+                && let Some(quarantined_at) = failure.quarantined_at
+                && Instant::now() - quarantined_at < self.policy.quarantine_for
+            {
+                continue;
+            }
+            let entry = state.index.entries.get(key);
             let photo = Arc::clone(photo);
             let have = entry.is_some_and(|entry| entry.bytes > 0);
             let current = entry.is_some_and(|entry| {
@@ -686,7 +847,17 @@ impl<A: ApiClient> Mirror<A> {
         let Some(file) = self.file_for(&fact.key) else {
             return Err(anyhow!("its name is too long to keep on disk"));
         };
-        let bytes = self.inner.get_photo_bytes(photo, SourceSize::L)?;
+        let bytes = self
+            .inner
+            .get_photo_bytes(photo, SourceSize::L)
+            .map_err(|error| {
+                /* A photo that has gone is the photo's business; anything else is the server's */
+                if error.downcast_ref::<PhotoNotFound>().is_some() {
+                    error
+                } else {
+                    error.context(ServerTrouble)
+                }
+            })?;
         /* Verified here rather than trusted from the wire. A transfer can end early -- this
          * project has a server that answers an abort with two replies and drops the session
          * mid-file -- and a short JPEG that is never decoded would be published as a photo and
@@ -695,6 +866,10 @@ impl<A: ApiClient> Mirror<A> {
             return Err(anyhow!("the server sent no bytes"));
         }
         image::load_from_memory(&bytes).context("what arrived is not a decodable image")?;
+        /* Checked once the size is known for certain, which only the download says */
+        if self.would_outgrow(&fact.key, bytes.len() as u64) {
+            return Err(OutOfRoom.into());
+        }
 
         let (date, area, country) = match self.inner.get_exif(photo) {
             Ok(metadata) => {
@@ -720,41 +895,49 @@ impl<A: ApiClient> Mirror<A> {
                 country,
                 missing_listings: 0,
                 first_missing: None,
-                failures: 0,
-                quarantined_at: None,
                 /* These are new bytes, so anything rendered from the old ones is wrong */
                 render: None,
             },
         );
+        state.index.failures.remove(&fact.key);
         log::debug!("Mirrored {} ({} bytes)", fact.key, bytes.len());
         Ok(())
     }
 
-    fn record_failure(&self, key: &str) {
-        let now = (self.clock)();
+    fn record_failure(&self, fact: &PhotoFacts) {
         let mut state = self.lock();
-        let entry = state.index.entries.entry(key.to_string()).or_default();
-        entry.failures += 1;
-        if entry.failures >= self.policy.failures_before_quarantine
-            && entry.quarantined_at.is_none()
-        {
-            entry.quarantined_at = now;
-            log::warn!(
-                "{key} has failed {} times and will only be retried occasionally",
-                entry.failures
-            );
+        state.failed_this_pass.insert(fact.key.clone());
+        let failure = state.index.failures.entry(fact.key.clone()).or_default();
+        if failure.fingerprint != fact.fingerprint {
+            *failure = Failure {
+                fingerprint: fact.fingerprint.clone(),
+                ..Failure::default()
+            };
+        }
+        failure.count += 1;
+        if failure.count >= self.policy.failures_before_quarantine {
+            if failure.quarantined_at.is_none() {
+                log::warn!(
+                    "{} has failed {} times and will only be retried occasionally",
+                    fact.key,
+                    failure.count
+                );
+            }
+            /* Restarted on every failure, so a photo that is still broken a day later waits
+             * another day rather than being retried every pass from then on */
+            failure.quarantined_at = Some(Instant::now());
         }
     }
 
-    fn out_of_room(&self) -> bool {
-        let used: u64 = self
-            .lock()
-            .index
-            .entries
-            .values()
-            .map(|entry| entry.bytes)
-            .sum();
-        self.cap.is_some_and(|cap| used >= cap)
+    /// Whether keeping `incoming` bytes as `key` would take the mirror past its share of the card.
+    /// Whatever is already kept as `key` is about to be replaced, so it does not count.
+    fn would_outgrow(&self, key: &str, incoming: u64) -> bool {
+        let Some(cap) = self.cap else {
+            return false;
+        };
+        let index = &self.lock().index;
+        let replaced = index.entries.get(key).map_or(0, |entry| entry.bytes);
+        index.bytes() - replaced + incoming > cap
     }
 
     fn save_index(&self) {
@@ -1035,6 +1218,13 @@ fn trusted_now() -> Option<DateTime<Utc>> {
     (now >= floor).then_some(now)
 }
 
+/// The most the mirror may occupy: its share of the space that is free for it, which includes what
+/// it already holds. The free space alone would shrink with every restart as the mirror grows, until
+/// a mirror well within its share counted as full.
+fn cap(free: u64, held: u64, policy: &Policy) -> u64 {
+    ((free + held) as f64 * policy.free_space_share) as u64
+}
+
 /// Bytes available on the filesystem holding `path`, where that can be found out.
 #[cfg(unix)]
 fn free_space(path: &Path) -> Option<u64> {
@@ -1090,6 +1280,13 @@ mod tests {
             .with_clock(a_known_monday)
     }
 
+    /// A first pass and then idle work until there is none left, i.e. the whole album mirrored.
+    /// A single call no longer does that on a cold mirror, which returns at the first photo.
+    fn mirror_everything(mirror: &Mirror<FakeApiClient>) {
+        mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+        while mirror.work_while_idle() {}
+    }
+
     fn keys(photos: &[MirroredPhoto]) -> Vec<String> {
         photos.iter().map(|photo| photo.key.clone()).collect()
     }
@@ -1099,9 +1296,7 @@ mod tests {
     fn photos_are_served_while_the_backend_is_unreachable() {
         let directory = temporary_directory("unreachable");
         let mirror = open(FakeApiClient::with_album(&["a.jpg", "b.jpg"]), &directory);
-        mirror
-            .get_photo_metadata(SortBy::TakenTime)
-            .expect("the first pass mirrors the album");
+        mirror_everything(&mirror);
 
         /* The server goes away completely */
         mirror.inner.listing_fails.store(true, Ordering::Relaxed);
@@ -1211,7 +1406,7 @@ mod tests {
     fn a_failed_listing_removes_nothing() {
         let directory = temporary_directory("failed-listing");
         let mirror = open(FakeApiClient::with_album(&["a.jpg", "b.jpg"]), &directory);
-        mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+        mirror_everything(&mirror);
 
         mirror.inner.listing_fails.store(true, Ordering::Relaxed);
         for _ in 0..5 {
@@ -1234,7 +1429,7 @@ mod tests {
             FakeApiClient::with_album(&["a.jpg", "b.jpg", "c.jpg", "d.jpg"]),
             &directory,
         );
-        mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+        mirror_everything(&mirror);
 
         mirror.inner.set_album(&["a.jpg", "b.jpg", "c.jpg"]);
         MockClock::advance(Duration::from_secs(7 * 60 * 60));
@@ -1254,7 +1449,7 @@ mod tests {
             FakeApiClient::with_album(&["a.jpg", "b.jpg", "c.jpg", "d.jpg"]),
             &directory,
         );
-        mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+        mirror_everything(&mirror);
         mirror.inner.set_album(&["a.jpg", "b.jpg", "c.jpg"]);
 
         /* Two successful listings it is missing from, and days apart on a clock that is believed */
@@ -1280,7 +1475,7 @@ mod tests {
             FakeApiClient::with_album(&["a.jpg", "b.jpg", "c.jpg", "d.jpg"]),
             &directory,
         );
-        mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+        mirror_everything(&mirror);
 
         mirror.inner.set_album(&["a.jpg"]);
         let mirror = mirror.with_clock(a_week_later);
@@ -1310,7 +1505,7 @@ mod tests {
             FakeApiClient::with_album(&["a.jpg", "b.jpg", "c.jpg", "d.jpg"]),
             &directory,
         );
-        mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+        mirror_everything(&mirror);
 
         mirror.inner.set_album(&["a.jpg", "b.jpg", "c.jpg"]);
         let mirror = mirror.with_clock(nobody_knows);
@@ -1331,7 +1526,7 @@ mod tests {
         let directory = temporary_directory("rebuild");
         {
             let mirror = open(FakeApiClient::with_album(&["a.jpg", "b.jpg"]), &directory);
-            mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+            mirror_everything(&mirror);
         }
         fs::write(directory.join("index.json"), b"this is not json").unwrap();
 
@@ -1436,6 +1631,131 @@ mod tests {
         let _ = fs::remove_dir_all(&directory);
     }
 
+    /// Three failures in a row within one pass is not three passes' worth of evidence, and on a
+    /// slow server it is three downloads of a file that is broken there.
+    #[test]
+    fn a_failing_photo_is_tried_once_per_pass() {
+        let directory = temporary_directory("once-per-pass");
+        let client = FakeApiClient::with_album(&["bad.jpg"]);
+        client.breaks("bad.jpg", b"not a photo at all");
+        let mirror = open(client, &directory);
+
+        mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+        while mirror.work_while_idle() {}
+
+        assert_eq!(
+            mirror.inner.downloads(),
+            1,
+            "nothing about the photo has changed since the last try, so trying again is waste"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// After a power cut the wall clock means nothing until a time server answers, and a broken
+    /// file on the server is no less broken for that.
+    #[test]
+    fn a_photo_that_keeps_failing_is_left_alone_without_a_trusted_clock() {
+        let directory = temporary_directory("quarantine-no-clock");
+        let client = FakeApiClient::with_album(&["bad.jpg"]);
+        client.breaks("bad.jpg", b"not a photo at all");
+        let mirror = open(client, &directory).with_clock(nobody_knows);
+
+        for _ in 0..3 {
+            MockClock::advance(Duration::from_secs(7 * 60 * 60));
+            mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+        }
+        MockClock::advance(Duration::from_secs(7 * 60 * 60));
+        mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+
+        assert_eq!(
+            mirror.inner.downloads(),
+            3,
+            "three failed passes are enough to stop trying every pass"
+        );
+        assert_eq!(mirror.status().quarantined, 1);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_quarantined_photo_is_tried_again_a_day_later() {
+        let directory = temporary_directory("quarantine-expires");
+        let client = FakeApiClient::with_album(&["bad.jpg"]);
+        client.breaks("bad.jpg", b"not a photo at all");
+        let mirror = open(client, &directory).with_clock(nobody_knows);
+        for _ in 0..3 {
+            MockClock::advance(Duration::from_secs(7 * 60 * 60));
+            mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+        }
+
+        /* Passes every seven hours: a day after the third failure is the fourth pass after it */
+        for _ in 0..4 {
+            MockClock::advance(Duration::from_secs(7 * 60 * 60));
+            mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+        }
+
+        assert_eq!(
+            mirror.inner.downloads(),
+            4,
+            "a quarantined photo is retried about once a day, not never and not every pass"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// This frame is switched off by pulling the plug, perhaps every evening. A quarantine that a
+    /// restart forgets would never outlast three passes on such a frame.
+    #[test]
+    fn a_quarantined_photo_stays_quarantined_across_a_restart() {
+        let directory = temporary_directory("quarantine-restart");
+        {
+            let client = FakeApiClient::with_album(&["bad.jpg"]);
+            client.breaks("bad.jpg", b"not a photo at all");
+            let mirror = open(client, &directory);
+            for _ in 0..3 {
+                MockClock::advance(Duration::from_secs(7 * 60 * 60));
+                mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+            }
+        }
+
+        let client = FakeApiClient::with_album(&["bad.jpg"]);
+        client.breaks("bad.jpg", b"not a photo at all");
+        let reopened = open(client, &directory);
+        reopened.get_photo_metadata(SortBy::TakenTime).unwrap();
+
+        assert_eq!(
+            reopened.inner.downloads(),
+            0,
+            "a restart is not news about the file, so it is not a reason to fetch it again"
+        );
+        assert_eq!(reopened.status().quarantined, 1);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// A photo fixed on the server should not wait out a day's quarantine to be seen.
+    #[test]
+    fn a_quarantined_photo_that_changes_is_tried_again_at_once() {
+        let directory = temporary_directory("quarantine-changed");
+        let client = FakeApiClient::with_album(&["bad.jpg"]);
+        client.breaks("bad.jpg", b"not a photo at all");
+        let mirror = open(client, &directory);
+        for _ in 0..3 {
+            MockClock::advance(Duration::from_secs(7 * 60 * 60));
+            mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+        }
+
+        mirror
+            .inner
+            .set_photos(vec![FakePhoto::new("bad.jpg").with_fingerprint("v2")]);
+        MockClock::advance(Duration::from_secs(7 * 60 * 60));
+        mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+
+        assert_eq!(
+            mirror.inner.downloads(),
+            4,
+            "the server says the file changed, so the reason for the quarantine may be gone"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
     #[test]
     fn one_bad_photo_does_not_stop_the_others_arriving() {
         let directory = temporary_directory("carry-on");
@@ -1443,6 +1763,7 @@ mod tests {
         client.breaks("bad.jpg", b"not a photo at all");
         let mirror = open(client, &directory);
 
+        mirror_everything(&mirror);
         let photos = mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
 
         assert_eq!(
@@ -1519,6 +1840,175 @@ mod tests {
             mirror.inner.listings(),
             1,
             "a minute later is not a new pass; the server is asked every six hours"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// A blast radius, not a cache policy: a hugely grown album must not fill the card and take the
+    /// system down with it, and reaching the limit has to be loud.
+    #[test]
+    fn the_mirror_stops_before_it_outgrows_its_share_of_the_card() {
+        let directory = temporary_directory("full");
+        let mirror = open(
+            FakeApiClient::with_album(&["a.jpg", "b.jpg", "c.jpg"]),
+            &directory,
+        )
+        .with_free_space(PHOTO.len() as u64 * 3);
+
+        mirror_everything(&mirror);
+
+        assert_eq!(
+            mirror.status().bytes,
+            PHOTO.len() as u64,
+            "a second photo would take it past its share, so it stops at one"
+        );
+        assert!(mirror.status().out_of_space, "and says so");
+        assert_eq!(
+            mirror.inner.downloads(),
+            2,
+            "the pass stops there rather than trying every photo left"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// The free space measured at startup no longer includes what the mirror already holds, so a
+    /// share of it alone would shrink with every restart until a healthy mirror counted as full.
+    #[test]
+    fn a_mirror_within_its_share_still_fits_after_a_restart() {
+        let directory = temporary_directory("full-after-restart");
+        {
+            let mirror = open(FakeApiClient::with_album(&["a.jpg", "b.jpg"]), &directory);
+            mirror_everything(&mirror);
+        }
+        /* The card had room for four photos; two are now the mirror's, and half of four is two */
+        let reopened = open(FakeApiClient::with_album(&["a.jpg", "b.jpg"]), &directory)
+            .with_free_space(PHOTO.len() as u64 * 2);
+        reopened.inner.set_photos(vec![
+            FakePhoto::new("a.jpg").with_fingerprint("v2"),
+            FakePhoto::new("b.jpg"),
+        ]);
+
+        mirror_everything(&reopened);
+
+        assert!(
+            !reopened.status().out_of_space,
+            "replacing a photo it already holds keeps the mirror at its share, not past it"
+        );
+        assert_eq!(reopened.inner.downloads(), 1);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// A frame switched on with nothing mirrored has an empty screen until something arrives, so
+    /// the first photo is shown as soon as it lands rather than after a whole slice of filling.
+    #[test]
+    fn a_cold_mirror_shows_the_first_photo_as_soon_as_it_lands() {
+        let directory = temporary_directory("cold-start");
+        let mirror = open(
+            FakeApiClient::with_album(&["a.jpg", "b.jpg", "c.jpg"]),
+            &directory,
+        );
+
+        let photos = mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+
+        assert_eq!(keys(&photos), vec!["a.jpg"]);
+        assert_eq!(
+            mirror.inner.downloads(),
+            1,
+            "nothing else is fetched before there is something on the screen"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// The fetcher asks for idle work several times a second. A server that is already struggling
+    /// must not hear from the frame that often.
+    #[test]
+    fn a_server_that_is_away_is_not_asked_again_at_once() {
+        let directory = temporary_directory("backoff");
+        let client = FakeApiClient::with_album(&["a.jpg"]);
+        client.listing_fails.store(true, Ordering::Relaxed);
+        let mirror = open(client, &directory);
+
+        for _ in 0..100 {
+            mirror.work_while_idle();
+            MockClock::advance(Duration::from_millis(250));
+        }
+
+        assert_eq!(
+            mirror.inner.listings(),
+            1,
+            "25 seconds of idle polling is one failed listing, not a hundred"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// A server can answer the listing and then go away. Asking it for every photo left in the
+    /// pass, several times a second, is the hammering that backing off the listing prevents.
+    #[test]
+    fn a_server_that_drops_out_mid_pass_is_not_asked_for_every_photo() {
+        let directory = temporary_directory("dropped-mid-pass");
+        let client = FakeApiClient::with_album(&["a.jpg", "b.jpg", "c.jpg"]);
+        client.downloads_fail.store(true, Ordering::Relaxed);
+        let mirror = open(client, &directory);
+
+        mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+        for _ in 0..100 {
+            mirror.work_while_idle();
+            MockClock::advance(Duration::from_millis(250));
+        }
+
+        assert_eq!(
+            mirror.inner.downloads(),
+            1,
+            "one failed download says the server is in trouble; the next waits"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn the_album_arrives_once_a_server_that_dropped_out_is_back() {
+        let directory = temporary_directory("dropped-and-back");
+        let client = FakeApiClient::with_album(&["a.jpg", "b.jpg", "c.jpg"]);
+        client.downloads_fail.store(true, Ordering::Relaxed);
+        let mirror = open(client, &directory);
+        mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+
+        mirror.inner.downloads_fail.store(false, Ordering::Relaxed);
+        MockClock::advance(Duration::from_secs(30 * 60));
+        while mirror.work_while_idle() {}
+
+        assert_eq!(
+            mirror.lock().index.held().count(),
+            2,
+            "everything but the photo that already failed this pass arrives without a new listing"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// Backing off is politeness, not giving up: the frame has to notice the server coming back.
+    #[test]
+    fn a_server_that_is_away_is_still_asked_every_half_hour() {
+        let directory = temporary_directory("backoff-cap");
+        let client = FakeApiClient::with_album(&["a.jpg"]);
+        client.listing_fails.store(true, Ordering::Relaxed);
+        let mirror = open(client, &directory);
+
+        mirror.work_while_idle();
+        for _ in 0..10 {
+            MockClock::advance(Duration::from_secs(30 * 60));
+            mirror.work_while_idle();
+        }
+        mirror.inner.listing_fails.store(false, Ordering::Relaxed);
+        MockClock::advance(Duration::from_secs(30 * 60));
+        while mirror.work_while_idle() {}
+
+        assert_eq!(
+            mirror.inner.listings(),
+            12,
+            "however long it has been away, it is asked again within thirty minutes"
+        );
+        assert!(
+            mirror.lock().index.holds("a.jpg"),
+            "and once it answers, the album arrives"
         );
         let _ = fs::remove_dir_all(&directory);
     }
@@ -1632,6 +2122,28 @@ mod tests {
             served.len(),
             PHOTO.len(),
             "and it must not simply be the original"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// Scaling a photo can take seconds on this hardware, and more than a minute in the tail. A
+    /// frame with an empty screen shows the original at once and scales it afterwards.
+    #[test]
+    fn a_cold_mirror_does_not_scale_the_first_photo_before_showing_it() {
+        let directory = temporary_directory("cold-start-unrendered");
+        let mirror = open_with_screen(
+            FakeApiClient::with_album(&["a.jpg", "b.jpg"]),
+            &directory,
+            (64, 48),
+        );
+
+        let photos = mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+
+        assert_eq!(keys(&photos), vec!["a.jpg"]);
+        assert_eq!(
+            mirror.status().rendered,
+            0,
+            "the first photo goes to the screen before anything is scaled"
         );
         let _ = fs::remove_dir_all(&directory);
     }
@@ -1892,7 +2404,7 @@ mod tests {
     fn the_status_reports_what_is_mirrored() {
         let directory = temporary_directory("status");
         let mirror = open(FakeApiClient::with_album(&["a.jpg", "b.jpg"]), &directory);
-        mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+        mirror_everything(&mirror);
 
         let status = mirror.status();
 

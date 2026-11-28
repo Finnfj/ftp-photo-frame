@@ -88,6 +88,9 @@ pub mod api {
         /// Photos whose download comes back as these bytes instead of a whole photo
         broken: Mutex<Vec<(String, Bytes)>>,
         pub listing_fails: AtomicBool,
+        /// The server lists the album but every download fails, the way it does when it drops
+        /// out part way through a pass
+        pub downloads_fail: AtomicBool,
         pub login_fails: AtomicBool,
         pub downloads: AtomicUsize,
         pub listings: AtomicUsize,
@@ -168,6 +171,9 @@ pub mod api {
 
         fn get_photo_bytes(&self, photo: &Self::Photo, _: SourceSize) -> Result<Bytes> {
             self.downloads.fetch_add(1, Ordering::Relaxed);
+            if self.downloads_fail.load(Ordering::Relaxed) {
+                bail!("the server did not answer")
+            }
             if let Some((_, bytes)) = self
                 .broken
                 .lock()
