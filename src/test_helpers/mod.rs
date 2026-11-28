@@ -333,3 +333,109 @@ pub fn is_get_photo_form(
         ("size", size),
     ])
 }
+
+/// Photos that say which way up they are meant to be shown, for testing that everything honours
+/// their orientation.
+///
+/// Built rather than stored, so no binary fixture enters the repo. The sensor pixels are 64x32,
+/// red in their top-left quarter and blue everywhere else, so which corner ends up red says how
+/// the photo was turned, and the edges say whether it was turned sideways.
+pub mod oriented {
+    use image::{
+        DynamicImage, GenericImageView, ImageEncoder, Rgb, RgbImage, codecs::jpeg::JpegEncoder,
+    };
+
+    /// The size of the pixels as stored, before any orientation is applied
+    pub const SENSOR: (u32, u32) = (64, 32);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Corner {
+        TopLeft,
+        TopRight,
+        BottomLeft,
+        BottomRight,
+    }
+
+    /// A JPEG whose EXIF Orientation tag holds `orientation`, or that has no EXIF at all
+    pub fn jpeg(orientation: Option<u16>) -> Vec<u8> {
+        let (width, height) = SENSOR;
+        let pixels = RgbImage::from_fn(width, height, |x, y| {
+            if x < width / 2 && y < height / 2 {
+                Rgb([255, 0, 0])
+            } else {
+                Rgb([0, 0, 255])
+            }
+        });
+        let mut bytes = vec![];
+        let mut encoder = JpegEncoder::new_with_quality(&mut bytes, 95);
+        if let Some(orientation) = orientation {
+            encoder
+                .set_exif_metadata(exif_with_orientation(orientation))
+                .expect("a JPEG can carry EXIF");
+        }
+        encoder
+            .encode_image(&pixels)
+            .expect("the fixture has to encode");
+        bytes
+    }
+
+    /// A TIFF structure with a single tag in IFD0: Orientation, a SHORT
+    fn exif_with_orientation(orientation: u16) -> Vec<u8> {
+        let mut tiff = b"MM\x00\x2a".to_vec();
+        tiff.extend_from_slice(&8u32.to_be_bytes());
+        tiff.extend_from_slice(&1u16.to_be_bytes());
+        tiff.extend_from_slice(&0x0112u16.to_be_bytes());
+        tiff.extend_from_slice(&3u16.to_be_bytes()); /* SHORT */
+        tiff.extend_from_slice(&1u32.to_be_bytes());
+        tiff.extend_from_slice(&orientation.to_be_bytes());
+        tiff.extend_from_slice(&[0, 0]);
+        tiff.extend_from_slice(&0u32.to_be_bytes());
+        tiff
+    }
+
+    /// The corner the red quarter ended up in. Looked for a little way in from each corner, so
+    /// that the blur of JPEG and of scaling at the edges does not decide it.
+    pub fn red_corner(image: &DynamicImage) -> Corner {
+        let (width, height) = image.dimensions();
+        let (inset_x, inset_y) = (width / 8, height / 8);
+        let (left, right) = (inset_x, width - 1 - inset_x);
+        let (top, bottom) = (inset_y, height - 1 - inset_y);
+        let red = [
+            (Corner::TopLeft, (left, top)),
+            (Corner::TopRight, (right, top)),
+            (Corner::BottomLeft, (left, bottom)),
+            (Corner::BottomRight, (right, bottom)),
+        ]
+        .into_iter()
+        .filter(|(_, (x, y))| {
+            let [r, _, b, _] = image.get_pixel(*x, *y).0;
+            r > 128 && b < 128
+        })
+        .map(|(corner, _)| corner)
+        .collect::<Vec<_>>();
+        assert_eq!(
+            red.len(),
+            1,
+            "exactly one corner should be red, got {red:?}"
+        );
+        red[0]
+    }
+
+    /// The pixels exactly as stored, with no orientation applied: what a decoder that ignores the
+    /// tag would show
+    pub fn as_stored(bytes: &[u8]) -> DynamicImage {
+        image::load_from_memory(bytes).expect("it has to be an image")
+    }
+
+    /// The orientation the bytes carry, as the `image` crate reads it, without decoding the pixels
+    pub fn tag_of(bytes: &[u8]) -> image::metadata::Orientation {
+        use image::ImageDecoder as _;
+        image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .expect("in-memory reads do not fail")
+            .into_decoder()
+            .expect("it has to be an image")
+            .orientation()
+            .expect("the orientation has to be readable")
+    }
+}
