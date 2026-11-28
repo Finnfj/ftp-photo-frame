@@ -24,3 +24,10 @@ See `docs/agents/domain.md`.
 
 `docs/research/` holds evidence gathered before a decision: notes that cite primary sources
 and decide nothing. An ADR decides; a research note is what it was decided against.
+
+## Checks and CI
+
+Run checks from Windows through `scripts/wsl-check.sh` (usage in its header); its `RESULT` lines
+are the status to trust. CI runs `ubuntu-latest`, a newer Ubuntu than WSL, so a green WSL run is
+not a green CI run: push the branch, run `gh workflow run CI --ref <branch>`, and see it green
+before fast-forwarding `main`.

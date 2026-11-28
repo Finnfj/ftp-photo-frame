@@ -11,11 +11,16 @@ and a small harness to the device, and runs the web app checks there
 against a throwaway album:
 
 ```bash
-PI_HOST=raspberrypi.local PI_USER=pi make deploy-and-test
+bash scripts/build-aarch64.sh
+BINARY=target/aarch64-unknown-linux-gnu/release/syno-photo-frame \
+  PI_HOST=raspberrypi.local PI_USER=pi make deploy-and-test
 ```
 
-It needs key-based ssh to the device and `cross` for the build; pass
-`BINARY=path/to/binary` to skip the build and use one you already have.
+It needs key-based ssh to the device. Run it from WSL on Windows, where
+the key lives; WSL cannot resolve `.local` names, so give `PI_HOST` as
+an IP address there. Without `BINARY` it falls back to building with
+`cross`, which `scripts/build-aarch64.sh` has replaced (see
+[Cross-compiling](#cross-compiling-for-the-raspberry-pi)).
 
 Nothing is installed on the device and a frame already running on it is
 left alone: the harness uses its own album under `~/.cache`, its own FTP
@@ -72,17 +77,33 @@ sudo apt-get install --assume-yes build-essential cmake pkg-config libsdl2-dev l
 built with its `gfx` and `ttf` features, and `cmake` because `aws-lc-sys`, which
 `reqwest` depends on, compiles C code.
 
-Then:
+Then run what CI runs:
 
 ```bash
-cargo test --all-features
-cargo clippy --all-targets --all-features -- --deny warnings
-cargo fmt --all --check
+make check
 ```
 
-`--all-features` also covers `ftps` (FTPS support), `motion-sensor` (GPIO
-support) and `web` (the web app for managing photos, see
-[Web App](README.md#web-app)), none of which are enabled by default.
+On Windows the tests cannot link SDL2, so they run in WSL. Go through
+`scripts/wsl-check.sh`, whose header says why and how: it reports each
+step's real exit status, which a command passed inline to
+`wsl bash -lc` can lose.
+
+`make check` covers every feature: `ftps` (FTPS support),
+`motion-sensor` (GPIO support), `web` (the web app for managing photos,
+see [Web App](README.md#web-app)) and `mqtt` (Home Assistant, see
+[Home Assistant](README.md#home-assistant)), none of which are enabled
+by default. It also builds once without any, which is what the Debian
+package ships.
+
+### Home Assistant, end to end
+
+`scripts/mqtt-checks.sh` runs a headless frame on a throwaway FTP album
+against a real Mosquitto broker and checks what Home Assistant would
+see: discovery, states, the controls, a broker restart, the last will.
+It needs `mosquitto`, `mosquitto-clients`, `python3-pyftpdlib` and a
+frame built with `--features mqtt,web`; `scripts/wsl-check.sh mqtt`
+builds that and runs it. Everything listens on 127.0.0.1 with
+throwaway credentials.
 
 To look at the web app's page while working on it, without an FTP server:
 
@@ -99,8 +120,7 @@ The target is a 64bit Raspberry Pi OS, i.e. `aarch64-unknown-linux-gnu`. Note
 that `.cargo/config.toml` deliberately does *not* set a default target, so plain
 `cargo` commands keep building for the host.
 
-[cross](https://github.com/cross-rs/cross) and a container engine (Docker or
-Podman) are needed:
+A container engine, Docker or Podman, is all that is needed:
 
 ```bash
 bash scripts/build-aarch64.sh
@@ -165,5 +185,11 @@ See the comments at the top of that file for details.
 ## Continuous integration
 
 [.github/workflows/ci.yml](.github/workflows/ci.yml) runs the formatting, lint
-and test checks for the host on every push and pull request, and builds a release
-binary for aarch64 which it uploads as a build artifact.
+and test checks for the host on every push and pull request, runs the Home
+Assistant end-to-end checks against a real broker, and builds a release binary
+for aarch64 which it uploads as a build artifact.
+
+It runs on `ubuntu-latest`, which is newer than the Ubuntu in WSL and has
+already behaved differently: its AppArmor profile confines
+`/usr/sbin/mosquitto`, which is why `mqtt-checks.sh` runs a copy of it. Run CI
+on a branch (`gh workflow run CI --ref <branch>`) before it reaches `main`.

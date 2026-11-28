@@ -13,3 +13,9 @@ instead; rustfmt and clippy already run there and in CI.
 - **A struct built in many tests is built through one shared builder** (`DirEntry::file(name)`,
   then struct-update syntax for the field the test cares about). Adding a field is then a one-line
   change, not an edit at every literal.
+- **A test that asserts something did not happen proves it could have.** Under the mock clock a
+  whole test's time can pass in microseconds, before the fetcher has decoded the next photo, so
+  "no photo was shown" holds whether the feature works or not. Slideshow-loop tests hold the clock
+  still until the next photo is ready (`Settle` in `src/lib.rs`), and the change shows the test
+  failing before the code that makes it pass. Why: the pause test passed with pausing not
+  implemented at all.
