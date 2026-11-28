@@ -176,10 +176,11 @@ pub struct AppState<T> {
 }
 
 impl<T> AppState<T> {
-    /// The first `max_bytes` of a mirrored photo, where the album is on the card.
-    fn mirrored_head(&self, path: &str, max_bytes: usize) -> Option<Bytes> {
+    /// The first `max_bytes` of a mirrored photo, where the album is on the card. `key` is the
+    /// photo's path as the album has it; see [FtpFiles::album_key].
+    fn mirrored_head(&self, key: &str, max_bytes: usize) -> Option<Bytes> {
         use std::io::Read as _;
-        let file = crate::mirror::mirrored_photo(&self.mirror.as_ref()?.photos, path)?;
+        let file = crate::mirror::mirrored_photo(&self.mirror.as_ref()?.photos, key)?;
         let mut head = Vec::new();
         std::fs::File::open(file)
             .ok()?
@@ -195,10 +196,10 @@ impl<T> AppState<T> {
     /// Only reached for photos with no preview embedded in them, which on this album is about two
     /// in five -- and those are exactly the ones that used to cost a full download and a full
     /// decode. The screen-sized copy is already a quarter of the pixels.
-    fn mirrored_whole(&self, path: &str) -> Option<Bytes> {
+    fn mirrored_whole(&self, key: &str) -> Option<Bytes> {
         let album = self.mirror.as_ref()?;
         let from = |directory: &std::path::Path| -> Option<Bytes> {
-            let file = crate::mirror::mirrored_photo(directory, path)?;
+            let file = crate::mirror::mirrored_photo(directory, key)?;
             let bytes = std::fs::read(file).ok()?;
             (!bytes.is_empty()).then(|| Bytes::from(bytes))
         };
@@ -388,18 +389,23 @@ fn album<T: FtpTransport>(
              * Reading the beginning of a local file costs nothing and cannot half-fail, where the
              * same thing over FTP needs a partial transfer -- which on this project's own server
              * means an abort that leaves the session unusable. */
+            /* The mirror knows the photo by its path decoded, where the request carries it
+             * encoded. A path that does not resolve is left for the server to refuse. */
+            let album_key = files.album_key(&path).ok();
+            let mirrored_head = || {
+                album_key
+                    .as_deref()
+                    .and_then(|key| state.mirrored_head(key, PREVIEW_HEAD_BYTES))
+            };
+            let mirrored_whole = || {
+                album_key
+                    .as_deref()
+                    .and_then(|key| state.mirrored_whole(key))
+            };
             match state.thumbnails.get(
                 &thumbnails::key(&path, modified.as_deref()),
-                || {
-                    state
-                        .mirrored_head(&path, PREVIEW_HEAD_BYTES)
-                        .map_or_else(|| files.read_head(&path, PREVIEW_HEAD_BYTES), Ok)
-                },
-                || {
-                    state
-                        .mirrored_whole(&path)
-                        .map_or_else(|| files.read(&path), Ok)
-                },
+                || mirrored_head().map_or_else(|| files.read_head(&path, PREVIEW_HEAD_BYTES), Ok),
+                || mirrored_whole().map_or_else(|| files.read(&path), Ok),
             ) {
                 Ok(bytes) => Response::thumbnail(bytes.to_vec()),
                 Err(error) => failed(error),
@@ -1784,6 +1790,31 @@ mod tests {
         );
         assert_eq!(response.content_type, "image/jpeg");
         assert!(!response.body.is_empty());
+        let _ = fs::remove_dir_all(&photos);
+    }
+
+    /// The page sends the path percent-encoded, slashes and spaces included, and the mirror keeps
+    /// the photo under its path as the album has it
+    #[test]
+    fn a_preview_of_a_photo_in_a_folder_with_a_space_in_its_name_is_made_from_the_mirror() {
+        let photos = a_mirror_holding("unused.jpg");
+        let file = crate::mirror::mirrored_photo(&photos, "summer 2025/beach day.jpg").unwrap();
+        fs::write(file, crate::web::thumbnails::TEST_JPEG).unwrap();
+        let mut transport = MockFtpTransport::new();
+        transport.expect_is_connected().return_const(false);
+        transport
+            .expect_connect()
+            .returning(|_, _| Err(anyhow!("the server is not answering")));
+
+        let response = answer(
+            &with_mirrored(state(transport), &photos),
+            &request(
+                Method::Get,
+                "/api/thumbnail?path=summer%202025%2Fbeach%20day.jpg",
+            ),
+        );
+
+        assert_eq!(response.status, 200, "the photo is on the card");
         let _ = fs::remove_dir_all(&photos);
     }
 

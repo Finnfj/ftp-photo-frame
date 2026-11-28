@@ -144,6 +144,17 @@ impl<T: FtpTransport> FtpFiles<T> {
         Ok(listing)
     }
 
+    /// The photo's path the way the slideshow and the mirror know it: decoded, checked, and
+    /// relative to the directory the share link points at, for example `summer/IMG 1.jpg`
+    pub fn album_key(&self, photo: &str) -> Result<String> {
+        let path = resolve_photo(&self.session.root, photo)?;
+        let root = join(&self.session.root, "");
+        Ok(path
+            .strip_prefix(&root)
+            .expect("a resolved photo is below the root")
+            .to_string())
+    }
+
     /// Downloads a photo, for the thumbnail to be rendered from
     pub fn read(&self, photo: &str) -> Result<Bytes> {
         let path = resolve_photo(&self.session.root, photo)?;
