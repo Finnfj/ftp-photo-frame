@@ -11,6 +11,9 @@ Issues live as GitHub issues on the fork, `Finnfj/ftp-photo-frame` (never upstre
 `Caleb9/syno-photo-frame`), driven through the `gh` CLI.
 See `docs/agents/issue-tracker.md`.
 
+A commit that finishes an issue ends with `Closes #<n>`; one that does part of it says
+`Part of #<n>`.
+
 ### Triage labels
 
 The five canonical triage roles, each label string equal to its name

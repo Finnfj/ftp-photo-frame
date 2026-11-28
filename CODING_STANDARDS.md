@@ -19,3 +19,19 @@ instead; rustfmt and clippy already run there and in CI.
   still until the next photo is ready (`Settle` in `src/lib.rs`), and the change shows the test
   failing before the code that makes it pass. Why: the pause test passed with pausing not
   implemented at all.
+
+## Photos
+
+- **Anything that shows a photo honours its orientation** (the EXIF Orientation tag), and turns it
+  exactly once. Pixels decoded for display go through `img::load_from_memory`, the one place
+  orientation is applied (from #7 on); a copy
+  made from already-turned pixels carries no orientation tag, or it is turned twice. Why:
+  [ADR 0004](docs/adr/0004-edit-photos-in-place.md) rotates photos by changing only the tag, so a
+  path that ignores it shows an edited photo the wrong way up.
+
+## Web app
+
+- **The page stays one embedded file with no build step.** `assets/web/index.html` is plain
+  HTML, CSS and JavaScript, included with `include_str!`; no framework, no bundler, nothing loaded
+  from another origin. The Content-Security-Policy in `src/web/routes.rs` is what holds this at
+  runtime, so a change that loosens it needs a reason in its commit message.

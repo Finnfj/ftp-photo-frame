@@ -11,13 +11,23 @@
 # on the way in, $? and ${PIPESTATUS[@]} included, so a failing run can read as passing. Here the
 # variables live inside the file, and each step ends on a RESULT line from its own exit status.
 #
-#   CARGO_TARGET_DIR  defaults to ~/target-spf: a Linux path, so WSL and Windows builds do not
-#                     fight over target/
+#   CARGO_TARGET_DIR  a Linux path, so WSL and Windows builds do not fight over target/. Defaults
+#                     to ~/target-spf for the main checkout and ~/target-spf-<folder name> for a
+#                     git worktree, so agents working in parallel worktrees neither wait on each
+#                     other's cargo lock nor rebuild each other's sources. A worktree's first run
+#                     is a cold build of several minutes and about 12 GB.
 #   PYTHON            a python3 that can import pyftpdlib, for mqtt (default python3)
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 99
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/target-spf}"
+# `wsl -- bash script` is not a login shell, so rustup's PATH entry is missing without this
+[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+if [ -f .git ]; then # a worktree's .git is a file pointing at the main checkout's
+  default_target="$HOME/target-spf-$(basename "$PWD")"
+else
+  default_target="$HOME/target-spf"
+fi
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$default_target}"
 
 failed=0
 step() { # name command...

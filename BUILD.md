@@ -86,7 +86,18 @@ make check
 On Windows the tests cannot link SDL2, so they run in WSL. Go through
 `scripts/wsl-check.sh`, whose header says why and how: it reports each
 step's real exit status, which a command passed inline to
-`wsl bash -lc` can lose.
+`wsl bash -lc` can lose. From a worktree under `.claude/worktrees/`:
+
+```bash
+wsl -d Ubuntu-24.04 --cd "C:\A\ftp-photo-frame\.claude\worktrees\<name>" -- bash scripts/wsl-check.sh test
+wsl -d Ubuntu-24.04 --cd "C:\A\ftp-photo-frame\.claude\worktrees\<name>" -- env FILTER=mirror:: bash scripts/wsl-check.sh test
+```
+
+Each git worktree builds into its own `~/target-spf-<folder name>` in
+WSL, so several agents can build at once without waiting on one
+another. The first run in a new worktree is a cold build: several
+minutes and about 12 GB. Delete `~/target-spf-<name>` once its worktree
+is gone.
 
 `make check` covers every feature: `ftps` (FTPS support),
 `motion-sensor` (GPIO support), `web` (the web app for managing photos,
