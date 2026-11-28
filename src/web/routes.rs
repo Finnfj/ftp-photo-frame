@@ -804,11 +804,13 @@ mod tests {
                         name: "beach".to_string(),
                         kind: EntryKind::Directory,
                         modified: None,
+                        size: None,
                     },
                     DirEntry {
                         name: "IMG_1234.jpg".to_string(),
                         kind: EntryKind::File,
                         modified: None,
+                        size: None,
                     },
                 ])
             });
@@ -897,6 +899,7 @@ mod tests {
                 name: "a.jpg".to_string(),
                 kind: EntryKind::File,
                 modified: None,
+                size: None,
             }])
         });
         transport.expect_store().return_once(|_, source| {

@@ -276,11 +276,13 @@ mod tests {
                 name: name.to_string(),
                 kind: EntryKind::Directory,
                 modified: None,
+                size: None,
             };
             let photo = |name: &str| DirEntry {
                 name: name.to_string(),
                 kind: EntryKind::File,
                 modified: None,
+                size: None,
             };
             Ok(match path {
                 "/Photos" => vec![
@@ -419,6 +421,7 @@ mod tests {
                 name: "a.jpg".to_string(),
                 kind: EntryKind::File,
                 modified: None,
+                size: None,
             }])
         });
         let (address, _) = start(transport);

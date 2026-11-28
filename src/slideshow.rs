@@ -822,6 +822,7 @@ mod tests {
     fn get_next_photo_fetches_the_first_ftp_photo() {
         let mut transport = MockFtpTransport::new();
         transport.expect_is_connected().return_const(true);
+        transport.expect_size().returning(|_| Ok(None));
         transport
             .expect_retrieve()
             .with(eq("/Photos/a.jpg"))
@@ -850,6 +851,7 @@ mod tests {
     fn get_next_photo_skips_the_ftp_photo_when_it_was_removed_from_the_directory() {
         let mut transport = MockFtpTransport::new();
         transport.expect_is_connected().return_const(true);
+        transport.expect_size().returning(|_| Ok(None));
         transport
             .expect_retrieve()
             .with(eq("/Photos/missing.jpg"))
@@ -886,11 +888,13 @@ mod tests {
     fn get_next_photo_rebuilds_the_sequence_when_a_refresh_was_requested() {
         let mut transport = MockFtpTransport::new();
         transport.expect_is_connected().return_const(true);
+        transport.expect_size().returning(|_| Ok(None));
         transport.expect_list_dir().return_once(|_| {
             Ok(vec![DirEntry {
                 name: "uploaded.jpg".to_string(),
                 kind: EntryKind::File,
                 modified: None,
+                size: None,
             }])
         });
         transport
@@ -916,6 +920,7 @@ mod tests {
     fn get_next_photo_rebuilds_the_sequence_only_once_per_change() {
         let mut transport = MockFtpTransport::new();
         transport.expect_is_connected().return_const(true);
+        transport.expect_size().returning(|_| Ok(None));
         transport
             .expect_list_dir()
             /* A second listing would mean the request was not cleared, and the slideshow would
@@ -927,11 +932,13 @@ mod tests {
                         name: "a.jpg".to_string(),
                         kind: EntryKind::File,
                         modified: None,
+                        size: None,
                     },
                     DirEntry {
                         name: "b.jpg".to_string(),
                         kind: EntryKind::File,
                         modified: None,
+                        size: None,
                     },
                 ])
             });
@@ -953,6 +960,7 @@ mod tests {
     fn get_next_photo_waits_while_the_album_is_empty_and_the_web_app_can_fill_it() {
         let mut transport = MockFtpTransport::new();
         transport.expect_is_connected().return_const(true);
+        transport.expect_size().returning(|_| Ok(None));
         transport
             .expect_list_dir()
             .times(1)
@@ -962,6 +970,7 @@ mod tests {
                 name: "late.jpg".to_string(),
                 kind: EntryKind::File,
                 modified: None,
+                size: None,
             }])
         });
         transport
@@ -985,6 +994,7 @@ mod tests {
     fn get_next_photo_reports_an_empty_album_when_there_is_no_web_app() {
         let mut transport = MockFtpTransport::new();
         transport.expect_is_connected().return_const(true);
+        transport.expect_size().returning(|_| Ok(None));
         transport.expect_list_dir().return_once(|_| Ok(vec![]));
         let mut slideshow = new_ftp_slideshow(transport, FakeRandom::default());
 
@@ -1009,6 +1019,7 @@ mod tests {
             path: path.to_string(),
             /* No date, so that the info box stays out of these assertions */
             modified: None,
+            size: None,
         }
     }
 

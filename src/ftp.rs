@@ -43,6 +43,11 @@ pub trait FtpTransport {
     /// Downloads a file in binary mode
     fn retrieve(&mut self, path: &str) -> Result<Bytes>;
 
+    /// The exact size of a file in bytes, from the `SIZE` command of RFC 3659, or [None] from a
+    /// server that does not implement it. Unlike the size in a listing, which RFC 3659 allows to be
+    /// approximate, this is what a whole download has to add up to.
+    fn size(&mut self, path: &str) -> Result<Option<u64>>;
+
     /// Downloads at most `max_bytes` from the start of a file, stopping the transfer early.
     ///
     /// A thumbnail only needs the preview a camera embeds in a photo's metadata, which sits in the
@@ -140,6 +145,10 @@ pub struct DirEntry {
     pub kind: EntryKind,
     /// [None] when the server did not report a usable modification time
     pub modified: Option<DateTime<Utc>>,
+    /// Size in bytes as the listing reported it, [None] for anything but a file. Good enough to
+    /// notice that a file changed, never to check that a download is whole: RFC 3659 lets a
+    /// listing's size be approximate.
+    pub size: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -365,6 +374,14 @@ impl FtpTransport for SuppaFtpTransport {
         Ok(bytes)
     }
 
+    fn size(&mut self, path: &str) -> Result<Option<u64>> {
+        match self.stream_mut()?.size(path) {
+            Ok(size) => Ok(Some(size as u64)),
+            Err(error) if is_command_unsupported(&error) => Ok(None),
+            Err(error) => Err(map_error(error)),
+        }
+    }
+
     /* Like RETR, these all take the remainder of the command line as the path, so an absolute one
      * with spaces in it passes through unchanged */
 
@@ -487,6 +504,9 @@ fn parse_entry(line: &str, listing: Listing) -> Option<DirEntry> {
              * timestamps are dropped rather than reported as more accurate than they are */
             Listing::List => None,
         },
+        /* suppaftp reports 0 when the listing gave no size, and an empty file is no photo
+         * anyway, so 0 means unknown */
+        size: (kind == EntryKind::File && file.size() > 0).then(|| file.size() as u64),
     })
 }
 
@@ -658,6 +678,7 @@ mod tests {
                 name: "IMG_1234.jpg".to_string(),
                 kind: EntryKind::File,
                 modified: Some(Utc.with_ymd_and_hms(2025, 10, 18, 14, 33, 7).unwrap()),
+                size: Some(4096),
             })
         );
     }
@@ -724,6 +745,7 @@ mod tests {
                 kind: EntryKind::File,
                 /* LIST timestamps are ambiguous, so they are discarded */
                 modified: None,
+                size: Some(1234),
             })
         );
     }

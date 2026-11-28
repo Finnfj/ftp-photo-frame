@@ -114,6 +114,7 @@ impl<T: FtpTransport> FtpApiClient<T> {
                     EntryKind::File if is_photo(&entry.name) => photos.push(FtpPhoto {
                         path: relative,
                         modified: entry.modified,
+                        size: entry.size,
                     }),
                     EntryKind::File => (),
                 }
@@ -223,17 +224,47 @@ impl<T: FtpTransport> ApiClient for FtpApiClient<T> {
         let bytes = self
             .with_reconnect(|transport| transport.retrieve(&path))
             .map_err(map_photo_not_found)?;
+        /* A transfer that ends early is indistinguishable from a whole one on the client's side,
+         * and this frame's server drops sessions mid-file. Only the server's exact size tells the
+         * two apart. A server without SIZE leaves the mirror's decode check as the only guard. */
+        let expected = match self.with_reconnect(|transport| transport.size(&path)) {
+            Ok(expected) => expected,
+            /* Any refusal here comes right after the file downloaded, so it says nothing about
+             * the photo, only that this server will not give its size */
+            Err(error) if error.downcast_ref::<InvalidFtpResponse>().is_some() => {
+                log::debug!("No exact size for {path}: {error:#}");
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(expected) = expected
+            && expected != bytes.len() as u64
+        {
+            bail!(
+                "Downloaded {} of the {expected} bytes of {path}",
+                bytes.len()
+            );
+        }
         self.last_photo
             .replace(Some((photo.path.clone(), bytes.clone())));
         Ok(bytes)
     }
 
-    /// The path identifies the photo, and the modification time the server reported in the listing
-    /// is the only change signal FTP offers without fetching the file.
+    /// The path identifies the photo. The modification time and size the listing reported are
+    /// the only change signals FTP offers without fetching the file; either one changing means the
+    /// file did, and a server that reports no time is judged on size alone.
+    ///
+    /// An edit that keeps both is missed. FTP has no checksum, and that is accepted (ADR 0002).
     fn photo_facts(&self, photo: &Self::Photo) -> PhotoFacts {
+        let modified = photo.modified.map(|modified| modified.to_rfc3339());
         PhotoFacts {
             key: photo.path.clone(),
-            fingerprint: photo.modified.map(|modified| modified.to_rfc3339()),
+            fingerprint: match (modified, photo.size) {
+                (Some(modified), Some(size)) => Some(format!("{modified} {size} bytes")),
+                (Some(modified), None) => Some(modified),
+                (None, Some(size)) => Some(format!("{size} bytes")),
+                (None, None) => None,
+            },
         }
     }
 }
@@ -248,6 +279,9 @@ pub struct FtpPhoto {
     /// Modification time reported by the server. Serves as the [SortBy::TakenTime] key, and is
     /// [None] when the server reported none.
     pub modified: Option<DateTime<Utc>>,
+
+    /// Size reported by the listing, a change signal alongside `modified`
+    pub size: Option<u64>,
 }
 
 /// An FTP server exposes no geotagging, so [Metadata::location] is always empty
@@ -633,6 +667,7 @@ mod tests {
                         name: "loop".to_string(),
                         kind: EntryKind::Symlink,
                         modified: None,
+                        size: None,
                     },
                     new_file("a.jpg", None),
                 ])
@@ -807,6 +842,16 @@ mod tests {
             .times(1)
             .in_sequence(&mut sequence)
             .return_once(|_| Ok(Bytes::from_static(&[42])));
+        transport
+            .expect_is_connected()
+            .times(1)
+            .in_sequence(&mut sequence)
+            .return_const(true);
+        transport
+            .expect_size()
+            .times(1)
+            .in_sequence(&mut sequence)
+            .return_once(|_| Ok(Some(1)));
         let client = new_client(transport, SHARE_LINK);
 
         let bytes = client
@@ -1068,9 +1113,104 @@ mod tests {
         FtpApiClient::build(transport, &Url::parse(share_link).unwrap()).unwrap()
     }
 
-    /// Most tests are not about connection handling, so the session is simply always up
+    /// Most tests are not about connection handling, so the session is simply always up. Nor are
+    /// they about checking a download's size, so the server is one without `SIZE`.
     fn expect_connected(transport: &mut MockFtpTransport) {
         transport.expect_is_connected().return_const(true);
+        transport.expect_size().returning(|_| Ok(None));
+    }
+
+    /// A transfer that ends early looks like a successful one to the client. The server's exact
+    /// size is the only way to tell, and this frame's server does drop sessions mid-file.
+    #[test]
+    fn get_photo_bytes_refuses_a_download_shorter_than_the_server_says() {
+        let mut transport = MockFtpTransport::new();
+        transport.expect_is_connected().return_const(true);
+        transport
+            .expect_retrieve()
+            .return_once(|_| Ok(Bytes::from_static(&[1, 2, 3, 4])));
+        transport
+            .expect_size()
+            .with(eq("/Photos/a.jpg"))
+            .return_once(|_| Ok(Some(10)));
+        let client = new_client(transport, SHARE_LINK);
+
+        let result = client.get_photo_bytes(&new_photo("a.jpg", None), SourceSize::L);
+
+        assert!(result.is_err(), "4 of 10 bytes is not the photo");
+    }
+
+    /// Some servers answer SIZE with 550 rather than 502 when they will not give it, for example
+    /// outside binary mode. The file has just downloaded, so that is a refusal, not a missing photo,
+    /// and treating it as a failure would quarantine every photo on such a server.
+    #[test]
+    fn get_photo_bytes_accepts_a_download_when_the_server_refuses_size() {
+        let mut transport = MockFtpTransport::new();
+        transport.expect_is_connected().return_const(true);
+        transport
+            .expect_retrieve()
+            .return_once(|_| Ok(Bytes::from_static(&[1, 2, 3, 4])));
+        transport
+            .expect_size()
+            .return_once(|_| Err(invalid_response(Status::FileUnavailable)));
+        let client = new_client(transport, SHARE_LINK);
+
+        let result = client.get_photo_bytes(&new_photo("a.jpg", None), SourceSize::L);
+
+        assert_eq!(result.unwrap().len(), 4);
+    }
+
+    #[test]
+    fn get_photo_bytes_accepts_a_download_of_the_size_the_server_says() {
+        let mut transport = MockFtpTransport::new();
+        transport.expect_is_connected().return_const(true);
+        transport
+            .expect_retrieve()
+            .return_once(|_| Ok(Bytes::from_static(&[1, 2, 3, 4])));
+        transport.expect_size().return_once(|_| Ok(Some(4)));
+        let client = new_client(transport, SHARE_LINK);
+
+        let result = client.get_photo_bytes(&new_photo("a.jpg", None), SourceSize::L);
+
+        assert_eq!(result.unwrap().len(), 4);
+    }
+
+    #[test]
+    fn a_photo_that_changes_size_reads_as_changed_even_at_the_same_time() {
+        let listed_at = |size| facts_of_the_only_photo(new_file_of_size("a.jpg", Some(18), size));
+
+        assert_ne!(
+            listed_at(4096).fingerprint,
+            listed_at(4097).fingerprint,
+            "a server that keeps the time on an edit still reports the new size"
+        );
+    }
+
+    #[test]
+    fn a_photo_without_a_time_is_still_told_apart_by_its_size() {
+        let listed_at = |size| facts_of_the_only_photo(new_file_of_size("a.jpg", None, size));
+
+        assert_ne!(listed_at(4096).fingerprint, listed_at(4097).fingerprint);
+        assert!(listed_at(4096).fingerprint.is_some());
+    }
+
+    /// Lists a directory holding just `entry`, and answers what the client says about it
+    fn facts_of_the_only_photo(entry: DirEntry) -> PhotoFacts {
+        let mut transport = MockFtpTransport::new();
+        expect_connected(&mut transport);
+        transport
+            .expect_list_dir()
+            .return_once(move |_| Ok(vec![entry]));
+        let client = new_client(transport, SHARE_LINK);
+        let photos = client.get_photo_metadata(SortBy::FileName).unwrap();
+        client.photo_facts(&photos[0])
+    }
+
+    fn new_file_of_size(name: &str, modified: Option<u32>, size: u64) -> DirEntry {
+        DirEntry {
+            size: Some(size),
+            ..new_file(name, modified)
+        }
     }
 
     fn new_file(name: &str, modified: Option<u32>) -> DirEntry {
@@ -1078,6 +1218,7 @@ mod tests {
             name: name.to_string(),
             kind: EntryKind::File,
             modified: modified.map(timestamp),
+            size: None,
         }
     }
 
@@ -1086,6 +1227,7 @@ mod tests {
             name: name.to_string(),
             kind: EntryKind::Directory,
             modified: None,
+            size: None,
         }
     }
 
@@ -1093,6 +1235,7 @@ mod tests {
         FtpPhoto {
             path: path.to_string(),
             modified: modified.map(timestamp),
+            size: None,
         }
     }
 

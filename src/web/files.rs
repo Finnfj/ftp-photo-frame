@@ -787,6 +787,7 @@ mod tests {
             name: name.to_string(),
             kind,
             modified: None,
+            size: None,
         }
     }
 
@@ -804,6 +805,7 @@ mod tests {
                         name: "IMG_1.jpg".to_string(),
                         kind: EntryKind::File,
                         modified: Some(Utc.with_ymd_and_hms(2025, 10, 18, 14, 33, 7).unwrap()),
+                        size: None,
                     },
                     entry("alps", EntryKind::Directory),
                 ])
