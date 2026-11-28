@@ -1,5 +1,5 @@
-//! A small web app for managing the photos on the FTP server from a phone or a laptop on the same
-//! network.
+//! A small web app for controlling the frame, and for managing the photos of an FTP album, from a
+//! phone or a laptop on the same network.
 //!
 //! Everything protocol-specific lives here; [routes] decides what a request means, and [files] is
 //! the only place that turns what a browser sent into an FTP path. The split is deliberate:
@@ -20,6 +20,7 @@ pub use crate::refresh::Refresh;
 use crate::diagnostics::{Diagnostics, WEB};
 
 use crate::{
+    frame_state::Control,
     ftp::{FtpSession, FtpTransport, SuppaFtpTransport},
     web::{
         files::FtpFiles,
@@ -39,28 +40,50 @@ const THUMBNAIL_CACHE_BYTES: usize = 32 * 1024 * 1024;
 /// for thousands of them, and the oldest go when it is reached.
 const THUMBNAIL_DISK_BYTES: u64 = 64 * 1024 * 1024;
 
+/// An FTP album, which the web app can change as well as show
+pub struct FtpAlbum {
+    /// The web app's own session: an FTP session is stateful, and the slideshow's is busy
+    pub session: FtpSession,
+    pub timeout: Duration,
+    /// Tells the mirror and the slideshow about a change made through the web app
+    pub refresh: Refresh,
+    /// The album as mirrored on the card, which previews are made from
+    pub mirror: Option<crate::mirror::Album>,
+}
+
 /// Everything the serving thread needs, built before it is spawned so that nothing borrows the
-/// command line
+/// command line. `album` is [None] for a Synology or Immich album, of which the web app shows only
+/// the frame.
 pub fn state(
     config: WebConfig,
-    session: FtpSession,
-    timeout: Duration,
-    refresh: Refresh,
+    album: Option<FtpAlbum>,
+    frame: Control,
     diagnostics: Arc<Diagnostics>,
     thumbnail_cache: Option<std::path::PathBuf>,
-    mirror: Option<crate::mirror::Album>,
 ) -> AppState<SuppaFtpTransport> {
     let mut thumbnails = Thumbnails::new(THUMBNAIL_CACHE_BYTES);
     if let Some(directory) = thumbnail_cache {
         log::info!("Keeping rendered previews in {}", directory.display());
         thumbnails = thumbnails.with_disk_cache(directory, THUMBNAIL_DISK_BYTES);
     }
+    let (files, mirror) = match album {
+        Some(album) => (
+            Some(FtpFiles::new(
+                album.session,
+                SuppaFtpTransport::new(album.timeout),
+                album.refresh,
+            )),
+            album.mirror,
+        ),
+        None => (None, None),
+    };
     AppState {
         config,
-        files: FtpFiles::new(session, SuppaFtpTransport::new(timeout), refresh),
+        files,
         thumbnails,
         diagnostics,
         mirror,
+        frame,
     }
 }
 
@@ -197,6 +220,7 @@ mod tests {
     use std::net::TcpStream;
 
     use crate::{
+        frame_state::{Commands, FrameState, Settings},
         ftp::{Credentials, DirEntry, FtpAddress, MockFtpTransport},
         web::routes::CUSTOM_HEADER,
     };
@@ -219,15 +243,30 @@ mod tests {
                 password: PASSWORD.to_string(),
                 bind: address,
             },
-            files: FtpFiles::new(fake_session(), transport, refresh.clone()),
+            files: Some(FtpFiles::new(fake_session(), transport, refresh.clone())),
             thumbnails: Thumbnails::new(1024 * 1024),
             diagnostics: Arc::new(Diagnostics::new()),
             /* These tests exercise the server against a fake FTP transport, so there is
              * nothing mirrored to read from */
             mirror: None,
+            frame: fake_frame(),
         };
         std::thread::spawn(move || serve(server, state));
         (address, refresh)
+    }
+
+    /// A frame whose slideshow loop is not running, which these tests do not need: the route
+    /// table's own tests cover the commands
+    fn fake_frame() -> Control {
+        Control {
+            state: Arc::new(FrameState::new(Settings {
+                motion_hold: Duration::ZERO,
+                standby_timeout: Duration::from_secs(300),
+                photo_change_interval: Duration::from_secs(30),
+            })),
+            commands: Commands::new().sender(),
+            has_motion_sensor: false,
+        }
     }
 
     fn fake_session() -> FtpSession {
@@ -297,12 +336,13 @@ mod tests {
                 password: PASSWORD.to_string(),
                 bind: "127.0.0.1:8099".parse().unwrap(),
             },
-            files: FtpFiles::new(fake_session(), transport, Refresh::default()),
+            files: Some(FtpFiles::new(fake_session(), transport, Refresh::default())),
             thumbnails: Thumbnails::new(1024 * 1024),
             diagnostics: Arc::new(Diagnostics::new()),
             /* These tests exercise the server against a fake FTP transport, so there is
              * nothing mirrored to read from */
             mirror: None,
+            frame: fake_frame(),
         };
         println!("Open http://127.0.0.1:8099/ and log in as {USER} / {PASSWORD}");
         serve(server, state);

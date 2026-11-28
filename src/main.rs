@@ -64,11 +64,11 @@ fn init_and_run() -> Result<()> {
     /* Motion sensor. Set up before SDL, so that a missing sensor or an unusable display power
      * command is reported before the screen is taken over by the slideshow. */
     let standby = match cli.motion_sensor_gpio {
-        /* Without a sensor the display is still switched when Home Assistant sets the display
-         * mode to off */
-        None if cli.mqtt_broker.is_some() => Standby::display_only(Box::new(
-            CommandDisplayPower::new(&cli.display_power_command)?,
-        )),
+        /* Without a sensor the display is still switched when Home Assistant or the web app
+         * sets the display mode to off */
+        None if cli.mqtt_broker.is_some() || cli.web_password.is_some() => Standby::display_only(
+            Box::new(CommandDisplayPower::new(&cli.display_power_command)?),
+        ),
         None => Standby::disabled(),
         Some(gpio_pin) => {
             /* The command is validated before the sensor is opened, so that a typo in it is
