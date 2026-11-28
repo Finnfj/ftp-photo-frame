@@ -778,6 +778,70 @@ mod tests {
         );
     }
 
+    fn page() -> String {
+        let response = answer(&state(MockFtpTransport::new()), &request(Method::Get, "/"));
+        String::from_utf8(response.body).expect("the page is text")
+    }
+
+    /// The policy is what keeps the page to one file loading nothing from elsewhere, and what
+    /// contains a file name crafted to look like markup. Restyling the page is no reason to touch
+    /// it; a change that has one says so in its commit and updates this.
+    #[test]
+    fn handle_serves_the_page_under_a_policy_that_forbids_every_other_source() {
+        let response = answer(&state(MockFtpTransport::new()), &request(Method::Get, "/"));
+
+        let policy = response
+            .headers
+            .iter()
+            .find(|(name, _)| *name == "Content-Security-Policy")
+            .map(|(_, value)| value.as_str());
+        assert_eq!(
+            policy,
+            Some(
+                "default-src 'none'; connect-src 'self'; img-src 'self'; \
+                 style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; \
+                 frame-ancestors 'none'"
+            )
+        );
+    }
+
+    /// The policy would block an outside font or script, but silently: the page would just look
+    /// or work wrong on the phone. This says which line did it.
+    #[test]
+    fn the_page_asks_for_nothing_from_another_origin() {
+        let page = page();
+
+        for tag in ["<link", "<script src", "<iframe", "@import"] {
+            assert!(!page.contains(tag), "the page contains {tag}");
+        }
+        for scheme in ["http://", "https://", "src=\"//", "href=\"//"] {
+            assert!(!page.contains(scheme), "the page refers to {scheme}");
+        }
+    }
+
+    #[test]
+    fn the_page_follows_the_system_light_or_dark_setting() {
+        let page = page();
+
+        assert!(page.contains("@media (prefers-color-scheme: light)"));
+        assert!(page.contains(r#"<meta name="color-scheme" content="dark light">"#));
+    }
+
+    /// Frame first, because controlling the frame is what the page is opened for most; the album
+    /// is a tap away
+    #[test]
+    fn the_page_opens_on_the_frame_tab_with_the_album_beside_it() {
+        let page = page();
+
+        assert!(page.contains(r#"role="tablist""#));
+        assert!(page.contains(
+            r#"<button role="tab" id="tab-frame" aria-controls="frame" aria-selected="true">"#
+        ));
+        assert!(page.contains(
+            r#"<button role="tab" id="tab-album" aria-controls="album" aria-selected="false">"#
+        ));
+    }
+
     #[test]
     fn handle_reports_an_unknown_route_as_not_found() {
         let response = answer(
