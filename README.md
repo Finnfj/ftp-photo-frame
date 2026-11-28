@@ -174,6 +174,12 @@ the process list; when the frame is started by systemd, an
 `Environment=` line in the unit file is the better place for it. Use
 `--web-bind` to change the address and port.
 
+The page opens on **Frame**, which shows what the frame is doing: whether
+the display is on or in standby, whether the slideshow is playing or
+paused, and what the motion sensor sees. The photos are under **Album**.
+It follows the light or dark setting of the phone or computer it is
+opened on.
+
 A photo uploaded this way does not wait for the current round through
 the album to finish: the display sequence is rebuilt from a fresh
 listing as soon as the upload lands. One photo has usually already been

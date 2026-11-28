@@ -1,3 +1,4 @@
+<!doctype html>
 <!--
   The whole web app: markup, style and behaviour in one file with no request to anywhere else, so
   that the page can forbid every external source in its Content-Security-Policy.
@@ -7,11 +8,22 @@
   encodeURIComponent. And every request that changes something carries the X-Photo-Frame header,
   which is what tells this server the request came from here rather than from another site the
   browser happened to have open.
+
+  The page has two tabs. Frame is what the frame is doing, and where its controls go; Album is the
+  photos on the FTP server. Each is a <section role="tabpanel">, and everything a tab needs lives
+  under its heading in the style, the markup and the script below.
 -->
+<html lang="en">
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#1e222a" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
 <title>Photo frame</title>
 
 <style>
+  /* The dark look is the frame's own; the light one follows the phone's setting. Colours are only
+     ever named through these, so a theme is nothing more than this block. */
   :root {
     --background: #14161a;
     --surface: #1e222a;
@@ -19,8 +31,27 @@
     --border: #333a47;
     --text: #e7e9ee;
     --muted: #949cad;
+    /* Amber is a fill; text in amber has its own shade, which on white has to be darker to read */
     --accent: #ffaa00;
+    --accent-text: #ffaa00;
+    --on-accent: #1a1204;
     --danger: #ff6b5e;
+    --shadow: rgba(0, 0, 0, .45);
+    --radius: .9rem;
+    --gutter: max(1rem, env(safe-area-inset-left), env(safe-area-inset-right));
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --background: #f4f2ee;
+      --surface: #ffffff;
+      --surface-raised: #ebe8e2;
+      --border: #dcd7cd;
+      --text: #1c1e23;
+      --muted: #626875;
+      --accent-text: #985a00;
+      --danger: #c42d22;
+      --shadow: rgba(60, 45, 15, .14);
+    }
   }
 
   * { box-sizing: border-box; }
@@ -31,12 +62,55 @@
 
   body {
     margin: 0;
-    padding: 0 0 5rem;
+    padding: 0 0 6rem;
     background: var(--background);
     color: var(--text);
     font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
     -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
   }
+
+  /* One column on a phone, kept to a readable width on a desktop */
+  .wrap { max-width: 64rem; margin: 0 auto; padding: 0 var(--gutter); }
+
+  h2 { margin: 0 0 .75rem; font-size: 1rem; font-weight: 600; }
+
+  .icon { width: 1.25rem; height: 1.25rem; flex: none; fill: none; stroke: currentColor;
+          stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+
+  .button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: .5rem;
+    min-height: 2.75rem;
+    padding: 0 1rem;
+    border: 1px solid var(--border);
+    border-radius: .75rem;
+    background: var(--surface-raised);
+    color: var(--text);
+    font: inherit;
+    font-weight: 500;
+    text-decoration: none;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .button:disabled { opacity: .5; cursor: default; }
+  .button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+  .button.danger { color: var(--danger); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .card {
+    margin: 0 0 1rem;
+    padding: 1rem;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    box-shadow: 0 1px 2px var(--shadow);
+  }
+
+  /* Top bar: the name of the thing and the two tabs, with the album's own bar beneath it while
+     the album is open */
 
   header {
     position: sticky;
@@ -44,68 +118,132 @@
     z-index: 2;
     background: var(--surface);
     border-bottom: 1px solid var(--border);
-    padding: env(safe-area-inset-top) 0 0;
+    padding-top: env(safe-area-inset-top);
+  }
+
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .75rem;
+    min-height: 3.75rem;
+  }
+
+  .brand { display: flex; align-items: center; gap: .6rem; margin: 0; font-size: 1.1rem; font-weight: 700; white-space: nowrap; }
+  .brand::before {
+    content: "";
+    width: .75rem;
+    height: .75rem;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 .6rem var(--accent);
+  }
+
+  [role="tablist"] {
+    display: flex;
+    gap: .25rem;
+    padding: .25rem;
+    border-radius: var(--radius);
+    background: var(--surface-raised);
+  }
+  [role="tab"] {
+    min-height: 2.75rem;
+    min-width: 5.5rem;
+    padding: 0 1rem;
+    border: 0;
+    border-radius: .7rem;
+    background: none;
+    color: var(--muted);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  [role="tab"][aria-selected="true"] { background: var(--accent); color: var(--on-accent); }
+
+  main { padding-top: 1rem; }
+
+  /* Frame */
+
+  .facts {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: .75rem;
+    margin: 0;
+  }
+  @media (min-width: 40rem) { .facts { grid-template-columns: repeat(4, 1fr); } }
+  .fact {
+    padding: .75rem;
+    border-radius: .7rem;
+    background: var(--surface-raised);
+    min-width: 0;
+  }
+  .fact dt { font-size: .8rem; color: var(--muted); }
+  .fact dd { margin: 0; }
+  .fact .value { display: block; font-size: 1.15rem; font-weight: 600; }
+  .fact .detail { display: block; font-size: .8rem; color: var(--muted); overflow-wrap: anywhere; }
+  .fact.stuck .value { color: var(--danger); }
+
+  #status dl { display: grid; grid-template-columns: auto 1fr; gap: .35rem 1rem; margin: 0; font-size: .9rem; }
+  #status dt { color: var(--muted); white-space: nowrap; }
+  #status dd { margin: 0; overflow-wrap: anywhere; }
+  #status .stuck { color: var(--danger); }
+
+  /* Album */
+
+  .albumbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .5rem 1rem;
+    padding-bottom: .75rem;
   }
 
   #breadcrumb {
+    flex: 1 1 12rem;
     display: flex;
     align-items: center;
-    gap: .25rem;
+    gap: .15rem;
+    min-width: 0;
     overflow-x: auto;
     white-space: nowrap;
-    padding: .75rem 1rem;
     scrollbar-width: none;
   }
   #breadcrumb::-webkit-scrollbar { display: none; }
-
   #breadcrumb button {
+    min-height: 2.75rem;
+    padding: 0 .35rem;
     background: none;
     border: 0;
-    color: var(--accent);
+    color: var(--accent-text);
     font: inherit;
-    padding: .25rem .1rem;
+    font-weight: 500;
     cursor: pointer;
   }
   #breadcrumb .separator { color: var(--muted); }
-  #breadcrumb .current { color: var(--text); padding: .25rem .1rem; }
+  #breadcrumb .current { padding: 0 .35rem; font-weight: 600; }
 
-  #toolbar {
-    display: flex;
-    gap: .5rem;
-    padding: 0 1rem .75rem;
-    flex-wrap: wrap;
-  }
-
-  .button {
-    display: inline-flex;
-    align-items: center;
-    gap: .4rem;
-    min-height: 2.75rem;
-    padding: 0 1rem;
-    border: 1px solid var(--border);
-    border-radius: .6rem;
-    background: var(--surface-raised);
-    color: var(--text);
-    font: inherit;
-    cursor: pointer;
-  }
-  .button:disabled { opacity: .5; cursor: default; }
-  .button.primary { background: var(--accent); border-color: var(--accent); color: #1a1204; font-weight: 600; }
-  .button.danger { color: var(--danger); }
+  .actions { display: flex; flex-wrap: wrap; gap: .5rem; }
 
   #file-input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 
-  main { padding: 1rem; }
-
-  #folders { list-style: none; margin: 0 0 1rem; padding: 0; }
-  #folders li { border-bottom: 1px solid var(--border); }
+  #folders {
+    list-style: none;
+    margin: 0 0 1rem;
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    overflow: hidden;
+  }
+  #folders:empty { display: none; }
+  #folders li + li { border-top: 1px solid var(--border); }
   #folders button {
     display: flex;
     align-items: center;
     gap: .75rem;
     width: 100%;
-    min-height: 3rem;
-    padding: .5rem 0;
+    min-height: 3.25rem;
+    padding: .5rem 1rem;
     background: none;
     border: 0;
     color: var(--text);
@@ -113,51 +251,68 @@
     text-align: left;
     cursor: pointer;
   }
+  #folders .folder { color: var(--accent-text); }
   #folders .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #folders .chevron { color: var(--muted); }
 
   #grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
-    gap: 4px;
+    grid-template-columns: repeat(auto-fill, minmax(6.5rem, 1fr));
+    gap: .4rem;
+  }
+  @media (min-width: 40rem) {
+    #grid { grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr)); gap: .6rem; }
   }
 
   .tile {
     position: relative;
     aspect-ratio: 1;
-    background: var(--surface);
-    border-radius: .4rem;
+    background: var(--surface-raised);
+    border-radius: .6rem;
     overflow: hidden;
   }
-  .tile img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .tile img { width: 100%; height: 100%; object-fit: cover; display: block; cursor: zoom-in; }
   .tile img.broken { opacity: .25; }
   .tile .caption {
     position: absolute;
     inset: auto 0 0 0;
-    padding: .3rem .4rem;
-    font-size: .7rem;
+    padding: 1.2rem .5rem .35rem;
+    font-size: .72rem;
     line-height: 1.2;
-    background: rgba(0, 0, 0, .6);
+    color: #fff;
+    background: linear-gradient(transparent, rgba(0, 0, 0, .7));
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    pointer-events: none;
   }
+  /* The whole corner is the button, so a thumb finds it; the visible circle is smaller */
   .tile .remove {
     position: absolute;
-    top: .25rem;
-    right: .25rem;
-    width: 1.9rem;
-    height: 1.9rem;
+    top: 0;
+    right: 0;
+    display: grid;
+    place-items: center;
+    width: 2.75rem;
+    height: 2.75rem;
+    padding: 0;
     border: 0;
-    border-radius: 50%;
-    background: rgba(0, 0, 0, .6);
+    background: none;
     color: #fff;
-    font-size: 1rem;
-    line-height: 1;
     cursor: pointer;
   }
+  .tile .remove span {
+    display: grid;
+    place-items: center;
+    width: 1.75rem;
+    height: 1.75rem;
+    border-radius: 50%;
+    background: rgba(0, 0, 0, .55);
+  }
+  .tile .remove .icon { width: 1rem; height: 1rem; }
 
-  #empty, #load-more { text-align: center; color: var(--muted); padding: 2rem 0; }
+  #empty { text-align: center; color: var(--muted); padding: 2rem 1rem; }
+  #load-more { display: flex; width: 100%; margin-top: 1rem; }
 
   #progress {
     position: fixed;
@@ -165,7 +320,8 @@
     z-index: 3;
     background: var(--surface);
     border-top: 1px solid var(--border);
-    padding: .75rem 1rem calc(.75rem + env(safe-area-inset-bottom));
+    box-shadow: 0 -.25rem 1rem var(--shadow);
+    padding: .75rem 0 calc(.75rem + env(safe-area-inset-bottom));
   }
   #progress .label { display: flex; justify-content: space-between; gap: 1rem; font-size: .85rem; }
   #progress .label .file { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -174,33 +330,21 @@
 
   #toast {
     position: fixed;
-    left: 1rem;
-    right: 1rem;
+    left: var(--gutter);
+    right: var(--gutter);
     bottom: calc(1rem + env(safe-area-inset-bottom));
     z-index: 4;
+    max-width: 30rem;
+    margin: 0 auto;
     padding: .75rem 1rem;
-    border-radius: .6rem;
-    background: var(--surface-raised);
+    border-radius: .75rem;
+    background: var(--surface);
     border: 1px solid var(--danger);
     color: var(--text);
-    box-shadow: 0 .5rem 1.5rem rgba(0, 0, 0, .5);
+    box-shadow: 0 .5rem 1.5rem var(--shadow);
   }
 
-  .tile img { cursor: zoom-in; }
-
-  #status {
-    margin: 0 0 1rem;
-    padding: .75rem 1rem;
-    border: 1px solid var(--border);
-    border-radius: .6rem;
-    background: var(--surface);
-    font-size: .85rem;
-  }
-  #status h2 { margin: 0 0 .5rem; font-size: .9rem; }
-  #status dl { display: grid; grid-template-columns: auto 1fr; gap: .25rem .75rem; margin: 0; }
-  #status dt { color: var(--muted); white-space: nowrap; }
-  #status dd { margin: 0; overflow-wrap: anywhere; }
-  #status .stuck { color: var(--danger); }
+  /* The photo viewer, dark in either theme because it frames a photo */
 
   #viewer {
     position: fixed;
@@ -208,22 +352,22 @@
     z-index: 5;
     display: flex;
     flex-direction: column;
-    background: rgba(0, 0, 0, .92);
+    background: rgba(0, 0, 0, .94);
+    color: #e7e9ee;
   }
-  /* display: flex above would otherwise win over the hidden attribute */
-  #viewer[hidden] { display: none; }
   #viewer .bar {
     display: flex;
     align-items: center;
-    gap: .75rem;
-    padding: calc(.75rem + env(safe-area-inset-top)) 1rem .75rem;
+    gap: .5rem;
+    padding: calc(.5rem + env(safe-area-inset-top)) var(--gutter) .5rem;
   }
   #viewer .bar .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #viewer .button { background: rgba(255, 255, 255, .1); border-color: transparent; color: inherit; }
   #viewer img {
     flex: 1;
     min-height: 0;
     object-fit: contain;
-    padding: 0 1rem calc(1rem + env(safe-area-inset-bottom));
+    padding: 0 var(--gutter) calc(1rem + env(safe-area-inset-bottom));
   }
   /* Until the photo has arrived there is nothing to show and nothing to dismiss. Hiding the image
    * rather than leaving it empty is what stops a tap on the blank area from closing the viewer and
@@ -233,46 +377,97 @@
     flex: 1;
     display: grid;
     place-items: center;
+    margin: 0;
     padding: 0 1rem;
     text-align: center;
-    color: var(--muted);
+    color: #949cad;
   }
   #viewer[data-state="loaded"] .state { display: none; }
-  #viewer[data-state="failed"] .state { color: var(--danger); }
+  #viewer[data-state="failed"] .state { color: #ff6b5e; }
+  /* Labels make way for the icons on a narrow phone, where the file name needs the room */
+  @media (max-width: 30rem) {
+    #viewer .button .label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+    #viewer .button { padding: 0 .75rem; }
+  }
 </style>
 
+<!-- Drawn once, used by reference: inline, so the policy that forbids every other source holds -->
+<svg hidden>
+  <symbol id="icon-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+  <symbol id="icon-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="icon-upload" viewBox="0 0 24 24"><path d="M12 16V4m-5 5 5-5 5 5M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></symbol>
+  <symbol id="icon-folder-plus" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zm9 3v6m-3-3h6"/></symbol>
+  <symbol id="icon-trash" viewBox="0 0 24 24"><path d="M4 7h16m-10 4v6m4-6v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></symbol>
+  <symbol id="icon-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  <symbol id="icon-download" viewBox="0 0 24 24"><path d="M12 4v12m-5-5 5 5 5-5M4 20h16"/></symbol>
+</svg>
+<template id="icon"><svg class="icon" aria-hidden="true"><use href=""/></svg></template>
+
 <header>
-  <nav id="breadcrumb" aria-label="Folders"></nav>
-  <div id="toolbar">
-    <label class="button primary" for="file-input">Upload photos</label>
-    <input id="file-input" type="file" multiple accept="image/jpeg,image/png,.jpg,.jpeg,.png">
-    <button class="button" id="new-folder">New folder</button>
-    <button class="button danger" id="remove-folder" hidden>Delete this folder</button>
-    <button class="button" id="toggle-status">Status</button>
+  <div class="wrap topbar">
+    <h1 class="brand">Photo frame</h1>
+    <nav role="tablist" aria-label="Sections">
+      <button role="tab" id="tab-frame" aria-controls="frame" aria-selected="true">Frame</button>
+      <button role="tab" id="tab-album" aria-controls="album" aria-selected="false">Album</button>
+    </nav>
+  </div>
+  <div class="wrap albumbar" id="album-bar" hidden>
+    <nav id="breadcrumb" aria-label="Folders"></nav>
+    <div class="actions">
+      <label class="button primary" for="file-input">
+        <svg class="icon" aria-hidden="true"><use href="#icon-upload"/></svg>Upload
+      </label>
+      <input id="file-input" type="file" multiple accept="image/jpeg,image/png,.jpg,.jpeg,.png">
+      <button class="button" id="new-folder">
+        <svg class="icon" aria-hidden="true"><use href="#icon-folder-plus"/></svg>New folder
+      </button>
+      <button class="button danger" id="remove-folder" hidden>
+        <svg class="icon" aria-hidden="true"><use href="#icon-trash"/></svg>Delete folder
+      </button>
+    </div>
   </div>
 </header>
 
-<main>
-  <section id="status" hidden aria-live="polite">
-    <h2>What the frame is doing</h2>
-    <dl></dl>
+<main class="wrap">
+  <section id="frame" role="tabpanel" aria-labelledby="tab-frame">
+    <!-- The frame's controls go here, above what it is doing -->
+    <div class="card" id="now" aria-live="polite">
+      <h2>Now</h2>
+      <dl class="facts"></dl>
+    </div>
+    <div class="card" id="status">
+      <h2>What the frame is doing</h2>
+      <dl></dl>
+    </div>
   </section>
-  <ul id="folders"></ul>
-  <div id="grid"></div>
-  <div id="empty" hidden>This folder is empty.</div>
-  <button class="button" id="load-more" hidden></button>
+
+  <section id="album" role="tabpanel" aria-labelledby="tab-album" hidden>
+    <ul id="folders"></ul>
+    <div id="grid"></div>
+    <div id="empty" class="card" hidden>This folder is empty.</div>
+    <button class="button" id="load-more" hidden></button>
+  </section>
 </main>
 
 <div id="progress" hidden>
-  <div class="label"><span class="file"></span><span class="count"></span></div>
-  <div class="track"><div class="bar"></div></div>
+  <div class="wrap">
+    <div class="label"><span class="file"></span><span class="count"></span></div>
+    <div class="track"><div class="bar"></div></div>
+  </div>
 </div>
 
 <div id="viewer" hidden>
   <div class="bar">
     <span class="name"></span>
-    <a class="button" id="viewer-download" download>Download</a>
-    <button class="button" id="viewer-close">Close</button>
+    <!-- Actions on the photo on screen sit in this group, ahead of Download -->
+    <div class="actions">
+      <a class="button" id="viewer-download" download>
+        <svg class="icon" aria-hidden="true"><use href="#icon-download"/></svg><span class="label">Download</span>
+      </a>
+      <button class="button" id="viewer-close">
+        <svg class="icon" aria-hidden="true"><use href="#icon-close"/></svg><span class="label">Close</span>
+      </button>
+    </div>
   </div>
   <img alt="">
   <p class="state"></p>
@@ -288,13 +483,15 @@
    * keeps the browser's stored password from being used against the frame from elsewhere. */
   const GUARD_HEADER = 'X-Photo-Frame';
 
-  /* Rendering every tile of a folder holding hundreds of photos would have the frame fetch and
-   * scale all of them, so they arrive a screenful at a time */
-  const PAGE_SIZE = 60;
-
-  const ROOT_LABEL = 'Photos';
-
   const el = {
+    tabs: [...document.querySelectorAll('[role="tab"]')],
+    albumBar: document.getElementById('album-bar'),
+    toast: document.getElementById('toast'),
+    iconTemplate: document.getElementById('icon'),
+
+    nowFacts: document.querySelector('#now .facts'),
+    statusList: document.querySelector('#status dl'),
+
     breadcrumb: document.getElementById('breadcrumb'),
     folders: document.getElementById('folders'),
     grid: document.getElementById('grid'),
@@ -307,27 +504,13 @@
     progressFile: document.querySelector('#progress .file'),
     progressCount: document.querySelector('#progress .count'),
     progressBar: document.querySelector('#progress .bar'),
-    toast: document.getElementById('toast'),
     viewer: document.getElementById('viewer'),
     viewerImage: document.querySelector('#viewer img'),
     viewerState: document.querySelector('#viewer .state'),
     viewerName: document.querySelector('#viewer .name'),
     viewerDownload: document.getElementById('viewer-download'),
     viewerClose: document.getElementById('viewer-close'),
-    status: document.getElementById('status'),
-    statusList: document.querySelector('#status dl'),
-    toggleStatus: document.getElementById('toggle-status'),
   };
-
-  /* Path of the folder on screen, relative to the shared directory, "" for the shared directory
-   * itself. Segments are joined with a slash; the whole thing is percent-encoded when it goes
-   * into a URL, so a slash inside it survives as a separator. */
-  let currentPath = '';
-  let shown = 0;
-  let photos = [];
-  /* Kept because deleting the last photo of a folder has to decide whether the folder is now
-   * empty, and the listing that said so is long gone by then */
-  let directories = [];
 
   /* Requests */
 
@@ -386,7 +569,191 @@
     return new Error('Not logged in');
   }
 
-  /* Rendering */
+  function showError(error) {
+    el.toast.textContent = error.message;
+    el.toast.hidden = false;
+    clearTimeout(showError.timer);
+    showError.timer = setTimeout(() => { el.toast.hidden = true; }, 6000);
+  }
+
+  /* An icon from the set drawn at the top of the page, copied from the template next to it */
+  function icon(name) {
+    const svg = el.iconTemplate.content.firstElementChild.cloneNode(true);
+    svg.querySelector('use').setAttribute('href', `#icon-${name}`);
+    return svg;
+  }
+
+  /* Tabs */
+
+  /* Frame opens first. The tab on screen is kept in the address, so that a reload or a bookmark
+   * comes back to it. */
+  const DEFAULT_TAB = 'frame';
+
+  /* Called with a tab's name each time it comes on screen */
+  const onShow = {
+    frame: () => refreshStatus(),
+    album: () => { if (!albumLoaded) openFolder(''); },
+  };
+
+  function currentTab() {
+    return el.tabs.find((tab) => tab.getAttribute('aria-selected') === 'true')
+      .getAttribute('aria-controls');
+  }
+
+  function showTab(name) {
+    for (const tab of el.tabs) {
+      const selected = tab.getAttribute('aria-controls') === name;
+      tab.setAttribute('aria-selected', String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+      document.getElementById(tab.getAttribute('aria-controls')).hidden = !selected;
+    }
+    el.albumBar.hidden = name !== 'album';
+    history.replaceState(null, '', name === DEFAULT_TAB ? location.pathname : `#${name}`);
+    onShow[name]();
+  }
+
+  for (const tab of el.tabs) {
+    tab.onclick = () => showTab(tab.getAttribute('aria-controls'));
+    /* Arrow keys move between tabs, as they do in any other tab list */
+    tab.onkeydown = (event) => {
+      const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+      if (!step) return;
+      const index = (el.tabs.indexOf(tab) + step + el.tabs.length) % el.tabs.length;
+      el.tabs[index].focus();
+      showTab(el.tabs[index].getAttribute('aria-controls'));
+    };
+  }
+
+  /* Frame */
+
+  /* How long a thread has to have been on one thing before it is worth pointing at. Fetching a
+   * photo over a slow link legitimately takes seconds; minutes means something is wrong. */
+  const STUCK_SECONDS = 120;
+
+  function describeAge(seconds) {
+    if (seconds === null || seconds === undefined) return 'never';
+    if (seconds < 60) return `${seconds}s ago`;
+    if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
+    return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m ago`;
+  }
+
+  function describeFor(seconds) {
+    if (seconds < 60) return `for ${seconds}s`;
+    if (seconds < 3600) return `for ${Math.floor(seconds / 60)}m`;
+    return `for ${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
+  }
+
+  /* The four things somebody looking at the frame from across the room wants to know, in the
+   * words of the glossary: standby, paused, motion */
+  function factsOf(status) {
+    const display = (() => {
+      if (status.display_on === null || status.display_on === undefined) {
+        return ['Unknown', 'not reported yet'];
+      }
+      if (status.display_mode === 'Automatic') {
+        return status.display_on ? ['On', 'follows motion'] : ['Standby', 'until motion'];
+      }
+      return [status.display_on ? 'On' : 'Off', `kept ${status.display_mode.toLowerCase()}`];
+    })();
+    const slideshow = (() => {
+      if (status.paused) return ['Paused', 'on the current photo'];
+      if (status.waiting_for_a_photo) return ['Waiting', 'for a photo to be uploaded', true];
+      return ['Playing', `changed ${describeAge(status.last_photo_shown_seconds_ago)}`];
+    })();
+    const motion = {
+      detected: ['Detected', 'somebody is there'],
+      clear: ['Clear', 'nobody seen lately'],
+      unreadable: ['Unreadable', 'the sensor does not answer', true],
+    }[status.motion] || ['None', 'no sensor reported'];
+    const album = status.album_photos === null
+      ? ['Not listed', 'yet']
+      : [`${status.album_photos}`, status.album_photos === 1 ? 'photo' : 'photos'];
+    return [['Display', ...display], ['Slideshow', ...slideshow], ['Motion', ...motion],
+      ['Album', ...album]];
+  }
+
+  function renderNow(status) {
+    el.nowFacts.replaceChildren();
+    for (const [label, value, detail, stuck] of factsOf(status)) {
+      const fact = document.createElement('div');
+      fact.className = stuck ? 'fact stuck' : 'fact';
+      const dt = document.createElement('dt');
+      dt.textContent = label;
+      const dd = document.createElement('dd');
+      const strong = document.createElement('span');
+      strong.className = 'value';
+      strong.textContent = value;
+      const small = document.createElement('span');
+      small.className = 'detail';
+      small.textContent = detail;
+      dd.append(strong, small);
+      fact.append(dt, dd);
+      el.nowFacts.append(fact);
+    }
+  }
+
+  function renderStatus(status) {
+    const rows = [];
+    for (const thread of status.threads) {
+      rows.push([thread.name, `${thread.doing} ${describeFor(thread.for_seconds)}`,
+        thread.for_seconds >= STUCK_SECONDS]);
+    }
+    rows.push(['last photo shown', describeAge(status.last_photo_shown_seconds_ago), false]);
+    rows.push(['last photo fetched', describeAge(status.last_photo_fetched_seconds_ago), false]);
+    if (status.mirror) {
+      rows.push(['photos on the card',
+        `${status.mirror.photos_held} of ${status.mirror.photos_listed}`, false]);
+      rows.push(['last sync', describeAge(status.mirror.last_sync_seconds_ago), false]);
+    }
+    rows.push(['uptime', describeFor(status.uptime_seconds).replace('for ', ''), false]);
+    rows.push(['version', status.version, false]);
+
+    el.statusList.replaceChildren();
+    for (const [label, value, stuck] of rows) {
+      const dt = document.createElement('dt');
+      dt.textContent = label;
+      const dd = document.createElement('dd');
+      dd.textContent = value;
+      if (stuck) dd.className = 'stuck';
+      el.statusList.append(dt, dd);
+    }
+  }
+
+  async function refreshStatus() {
+    if (currentTab() !== 'frame' || document.hidden) return;
+    try {
+      const status = await request('GET', '/api/status', {});
+      renderNow(status);
+      renderStatus(status);
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  /* Cheap enough to poll: the route reads values already in memory and touches no FTP */
+  setInterval(refreshStatus, 5000);
+  document.addEventListener('visibilitychange', refreshStatus);
+
+  /* Album */
+
+  /* Rendering every tile of a folder holding hundreds of photos would have the frame fetch and
+   * scale all of them, so they arrive a screenful at a time */
+  const PAGE_SIZE = 60;
+
+  const ROOT_LABEL = 'Photos';
+
+  /* The album is listed the first time its tab is opened, not before: somebody who only came to
+   * look at the frame costs the FTP server nothing */
+  let albumLoaded = false;
+  /* Path of the folder on screen, relative to the shared directory, "" for the shared directory
+   * itself. Segments are joined with a slash; the whole thing is percent-encoded when it goes
+   * into a URL, so a slash inside it survives as a separator. */
+  let currentPath = '';
+  let shown = 0;
+  let photos = [];
+  /* Kept because deleting the last photo of a folder has to decide whether the folder is now
+   * empty, and the listing that said so is long gone by then */
+  let directories = [];
 
   function segments(path) {
     return path === '' ? [] : path.split('/');
@@ -416,20 +783,23 @@
       el.breadcrumb.append(
         crumb(part, parts.slice(0, index + 1).join('/'), index === parts.length - 1));
     });
+    /* The folder on screen is the end of the trail, which on a phone is off to the right */
+    el.breadcrumb.scrollLeft = el.breadcrumb.scrollWidth;
   }
 
   function renderFolders(directories) {
     el.folders.replaceChildren();
     for (const directory of directories) {
+      const folder = icon('folder');
+      folder.classList.add('folder');
       const name = document.createElement('span');
       name.className = 'name';
       name.textContent = directory.name;
-      const chevron = document.createElement('span');
-      chevron.className = 'chevron';
-      chevron.textContent = '›';
+      const chevron = icon('chevron');
+      chevron.classList.add('chevron');
 
       const button = document.createElement('button');
-      button.append(folderIcon(), name, chevron);
+      button.append(folder, name, chevron);
       button.onclick = () =>
         openFolder(currentPath === '' ? directory.name : `${currentPath}/${directory.name}`);
 
@@ -437,13 +807,6 @@
       item.append(button);
       el.folders.append(item);
     }
-  }
-
-  function folderIcon() {
-    const icon = document.createElement('span');
-    icon.textContent = '📁';
-    icon.setAttribute('aria-hidden', 'true');
-    return icon;
   }
 
   function renderNextPage() {
@@ -483,10 +846,13 @@
     caption.className = 'caption';
     caption.textContent = photo.name;
 
+    const circle = document.createElement('span');
+    circle.append(icon('close'));
     const remove = document.createElement('button');
     remove.className = 'remove';
     remove.title = `Delete ${photo.name}`;
-    remove.textContent = '×';
+    remove.setAttribute('aria-label', `Delete ${photo.name}`);
+    remove.append(circle);
 
     const tile = document.createElement('div');
     tile.className = 'tile';
@@ -526,69 +892,10 @@
     el.viewerImage.removeAttribute('src');
   }
 
-  /* How long a thread has to have been on one thing before it is worth pointing at. Fetching a
-   * photo over a slow link legitimately takes seconds; minutes means something is wrong. */
-  const STUCK_SECONDS = 120;
-
-  function describeAge(seconds) {
-    if (seconds === null || seconds === undefined) return 'never';
-    if (seconds < 60) return `${seconds}s ago`;
-    if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
-    return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m ago`;
-  }
-
-  function describeFor(seconds) {
-    if (seconds < 60) return `for ${seconds}s`;
-    if (seconds < 3600) return `for ${Math.floor(seconds / 60)}m`;
-    return `for ${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
-  }
-
-  function renderStatus(status) {
-    const rows = [];
-    for (const thread of status.threads) {
-      rows.push([thread.name, `${thread.doing} ${describeFor(thread.for_seconds)}`,
-        thread.for_seconds >= STUCK_SECONDS]);
-    }
-    rows.push(['last photo shown', describeAge(status.last_photo_shown_seconds_ago), false]);
-    rows.push(['last photo fetched', describeAge(status.last_photo_fetched_seconds_ago), false]);
-    rows.push(['photos in album',
-      status.album_photos === null ? 'not listed yet' : String(status.album_photos), false]);
-    if (status.waiting_for_a_photo) rows.push(['album', 'empty, waiting for an upload', true]);
-    rows.push(['uptime', describeFor(status.uptime_seconds).replace('for ', ''), false]);
-    rows.push(['version', status.version, false]);
-
-    el.statusList.replaceChildren();
-    for (const [label, value, stuck] of rows) {
-      const dt = document.createElement('dt');
-      dt.textContent = label;
-      const dd = document.createElement('dd');
-      dd.textContent = value;
-      if (stuck) dd.className = 'stuck';
-      el.statusList.append(dt, dd);
-    }
-  }
-
-  async function refreshStatus() {
-    if (el.status.hidden) return;
-    try {
-      renderStatus(await request('GET', '/api/status', {}));
-    } catch (error) {
-      showError(error);
-    }
-  }
-
-  function showError(error) {
-    el.toast.textContent = error.message;
-    el.toast.hidden = false;
-    clearTimeout(showError.timer);
-    showError.timer = setTimeout(() => { el.toast.hidden = true; }, 6000);
-  }
-
-  /* Actions */
-
   async function openFolder(path) {
     try {
       const listing = await request('GET', '/api/list', { path });
+      albumLoaded = true;
       currentPath = path;
       photos = listing.photos;
       directories = listing.directories;
@@ -676,12 +983,9 @@
   el.fileInput.onchange = () => {
     if (el.fileInput.files.length > 0) uploadAll([...el.fileInput.files]);
   };
-  el.toggleStatus.onclick = () => {
-    el.status.hidden = !el.status.hidden;
-    refreshStatus();
-  };
-  /* Cheap enough to poll: the route reads values already in memory and touches no FTP */
-  setInterval(refreshStatus, 5000);
+  el.newFolder.onclick = createFolder;
+  el.removeFolder.onclick = removeFolder;
+  el.loadMore.onclick = renderNextPage;
 
   el.viewerClose.onclick = closeViewer;
   /* The bar is excluded so that reaching for Download does not dismiss the thing being
@@ -693,9 +997,6 @@
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && !el.viewer.hidden) closeViewer();
   });
-  el.newFolder.onclick = createFolder;
-  el.removeFolder.onclick = removeFolder;
-  el.loadMore.onclick = renderNextPage;
 
-  openFolder('');
+  showTab(location.hash === '#album' ? 'album' : DEFAULT_TAB);
 </script>
