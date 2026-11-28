@@ -55,7 +55,14 @@ on. Distinct from standby, where nobody is there, and from a stall, where nobody
 _Avoid_: Frozen, held, stopped
 
 **Web app**:
-The page the frame serves on the local network for managing the album it is showing: browsing,
-uploading and deleting photos. Only available with an FTP album, since a Synology or Immich share
-link offers no way to change what is in it.
-_Avoid_: Admin panel, UI, dashboard
+The page the frame serves on the local network for controlling the frame and managing the album
+it is showing. The controls work with any album; changing what is in the album (uploading,
+deleting, cropping, rotating) only works with an FTP album, since a Synology or Immich share link
+offers no way to change it.
+_Avoid_: Admin panel, UI, dashboard, gallery
+
+**Orientation**:
+Which way up a photo is meant to be shown, recorded alongside the photo by the camera rather than
+baked into its pixels. Everything that shows a photo honours it; rotating a photo changes its
+orientation and leaves its pixels alone.
+_Avoid_: Rotation (for the stored fact), EXIF rotation
