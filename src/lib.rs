@@ -32,7 +32,7 @@ use crate::{
     cli::{Backend, Cli},
     diagnostics::{DISPLAY, Diagnostics, FETCHER},
     env::Env,
-    frame_state::{FrameState, Settings},
+    frame_state::{Command, Commands, DisplayMode, FrameState, Settings},
     ftp::SuppaFtpTransport,
     http::{CookieStore, HttpClient},
     img::{DynamicImage, Framed},
@@ -78,6 +78,10 @@ mod test_helpers;
 const LOOP_SLEEP_DURATION: Duration = Duration::from_millis(100);
 
 /// Slideshow loop
+///
+/// The arguments are the frame's outside world, each its own seam for the tests; grouping them
+/// would only rename the list.
+#[allow(clippy::too_many_arguments)]
 pub fn run<H, R>(
     cli: &Cli,
     (http_client, cookie_store): (&H, &impl CookieStore),
@@ -86,6 +90,7 @@ pub fn run<H, R>(
     this_crate_version: &str,
     env: &impl Env,
     standby: Standby,
+    commands: Commands,
 ) -> Result<()>
 where
     H: HttpClient + Sync,
@@ -94,6 +99,8 @@ where
     let current_image = show_welcome_screen(cli, sdl)?;
     let diagnostics = Arc::new(Diagnostics::new());
     let frame_state = Arc::new(FrameState::new(Settings::from_cli(cli)));
+    let command_sender = commands.sender();
+    let commands = commands.into_receiver();
     let has_motion_sensor = standby.has_sensor();
     let standby = standby.start(&frame_state)?;
     /* Held until the slideshow ends, so that the frame says goodbye to Home Assistant on the way
@@ -105,6 +112,7 @@ where
         has_motion_sensor,
         &frame_state,
         &diagnostics,
+        command_sender,
     )?;
 
     thread::scope::<'_, _, Result<()>>(|thread_scope| {
@@ -128,6 +136,7 @@ where
             env,
             standby,
             frame_state,
+            commands,
             diagnostics,
         )
     })
@@ -165,6 +174,7 @@ fn select_backend_and_start_slideshow<H, R>(
     env: &impl Env,
     standby: StandbySwitch,
     frame_state: Arc<FrameState>,
+    commands: Receiver<Command>,
     diagnostics: Arc<Diagnostics>,
 ) -> Result<()>
 where
@@ -206,6 +216,7 @@ where
             env,
             standby,
             frame_state,
+            commands,
             None,
             diagnostics,
         ),
@@ -225,6 +236,7 @@ where
             env,
             standby,
             frame_state,
+            commands,
             None,
             diagnostics,
         ),
@@ -258,6 +270,7 @@ where
                 env,
                 standby,
                 frame_state,
+                commands,
                 refresh,
                 diagnostics,
             )
@@ -374,6 +387,7 @@ fn start_mqtt(
     has_motion_sensor: bool,
     frame_state: &Arc<FrameState>,
     diagnostics: &Arc<Diagnostics>,
+    commands: mpsc::Sender<Command>,
 ) -> Result<Option<mqtt::Mqtt>> {
     let Some(broker) = &cli.mqtt_broker else {
         return Ok(None);
@@ -408,6 +422,7 @@ fn start_mqtt(
         config,
         Arc::clone(frame_state),
         Arc::clone(diagnostics),
+        commands,
     )?))
 }
 
@@ -419,6 +434,7 @@ fn start_mqtt(
     _: bool,
     _: &Arc<FrameState>,
     _: &Arc<Diagnostics>,
+    _: mpsc::Sender<Command>,
 ) -> Result<Option<()>> {
     if cli.mqtt_broker.is_some() {
         bail!(
@@ -461,6 +477,7 @@ fn slideshow_loop<A, R>(
     env: &impl Env,
     mut standby: StandbySwitch,
     frame_state: Arc<FrameState>,
+    commands: Receiver<Command>,
     refresh: Option<Refresh>,
     diagnostics: Arc<Diagnostics>,
 ) -> Result<()>
@@ -487,11 +504,34 @@ where
             Arc::clone(&diagnostics),
         )?;
 
+        /* Set by a request for the next photo, and cleared once one is on screen */
+        let mut next_photo_requested = false;
+
         let loop_result = loop {
             sdl.handle_quit_event()?;
 
+            /* Carried out before the display is switched, so that a new display mode takes effect
+             * in this very iteration */
+            for command in commands.try_iter() {
+                log::debug!("Carrying out {command:?}");
+                match command {
+                    Command::SetDisplayMode(mode) => frame_state.set_display_mode(mode),
+                    Command::SetPaused(paused) => frame_state.set_paused(paused),
+                    Command::NextPhoto => next_photo_requested = true,
+                    Command::Set(setting, value) => frame_state.set(setting, value),
+                }
+            }
+
             if standby.update() == DisplayState::Asleep {
-                diagnostics.doing(DISPLAY, "display asleep, nobody is watching");
+                if next_photo_requested {
+                    log::info!("Not showing the next photo: the display is off");
+                    next_photo_requested = false;
+                }
+                let doing = match frame_state.snapshot().display_mode {
+                    DisplayMode::Off => "display switched off on request",
+                    _ => "display asleep, nobody is watching",
+                };
+                diagnostics.doing(DISPLAY, doing);
                 /* Nobody is watching, so the slideshow pauses along with the display. The photo
                  * fetching thread blocks on its own once it has filled the channel. last_change is
                  * deliberately left alone: by the time somebody shows up again its interval has
@@ -507,8 +547,19 @@ where
                 update_notification.show_on_current_image(&mut current_image, sdl)?;
             }
 
+            let snapshot = frame_state.snapshot();
+            if snapshot.paused && !next_photo_requested {
+                /* Said in so many words, so that the status page does not mistake a paused frame
+                 * for one waiting on its interval -- or for a stall */
+                diagnostics.doing(DISPLAY, "paused on request");
+                thread_sleep(LOOP_SLEEP_DURATION);
+                continue;
+            }
+
             let elapsed_display_duration = Instant::now() - last_change;
-            if elapsed_display_duration < frame_state.snapshot().settings.photo_change_interval {
+            if !next_photo_requested
+                && elapsed_display_duration < snapshot.settings.photo_change_interval
+            {
                 /* Reported so that the activity changes between photos. Without it the thread
                  * stays on "showing a photo" from the first one onwards, and its age -- the whole
                  * point of reporting it -- grows for ever on a perfectly healthy frame. */
@@ -567,6 +618,7 @@ where
                 overlay_staleness(sdl, cli, &diagnostics)?;
 
                 last_change = Instant::now();
+                next_photo_requested = false;
 
                 sdl.swap_textures();
                 current_image = next_photo.image;
@@ -749,6 +801,7 @@ mod tests {
         api_client::syno_client::Login,
         cli::Parser,
         env::MockEnv,
+        frame_state::{DisplayMode, Setting},
         http::{Jar, MockHttpResponse, StatusCode},
         sdl::MockSdl,
         standby::{MockDisplayPower, MockMotionSensor, PowerState},
@@ -824,6 +877,7 @@ mod tests {
             "1.2.3",
             &MockEnv::default(),
             Standby::disabled(),
+            Commands::new(),
         );
 
         assert!(result.is_err_and(|e| e.is::<LoginError>()));
@@ -864,6 +918,7 @@ mod tests {
             "1.2.3",
             &MockEnv::default(),
             Standby::disabled(),
+            Commands::new(),
         );
 
         assert!(result.is_err_and(|e| e.is::<LoginError>()));
@@ -959,6 +1014,7 @@ mod tests {
             "1.2.3",
             &MockEnv::default().with_default_expectations(),
             Standby::disabled(),
+            Commands::new(),
         );
 
         /* If failed request bubbled up its error and broke the main slideshow loop, we would
@@ -1057,6 +1113,7 @@ mod tests {
             "1.2.3",
             &MockEnv::default().with_default_expectations(),
             Standby::disabled(),
+            Commands::new(),
         );
 
         /* If failed request bubbled up its error and broke the main slideshow loop, we would
@@ -1084,6 +1141,7 @@ mod tests {
             "1.2.3",
             &MockEnv::default(),
             Standby::disabled(),
+            Commands::new(),
         );
 
         let error = result.expect_err("the option has no meaning for a Synology album");
@@ -1205,6 +1263,225 @@ mod tests {
         );
     }
 
+    /* Controls, sent through the command channel while the slideshow runs */
+
+    /// Holds the mock clock still for a moment of real time after each photo appears, so that the
+    /// fetcher has the next one decoded before any interval can pass. Without it, a whole test's
+    /// worth of mock time can go by while the next photo is still being decoded, and "no photo was
+    /// shown" passes whether the slideshow was paused or not.
+    struct Settle {
+        shown: usize,
+        at: std::time::Instant,
+    }
+
+    impl Settle {
+        fn new() -> Self {
+            Self {
+                shown: 0,
+                at: std::time::Instant::now(),
+            }
+        }
+
+        fn ready(&mut self, shown: usize) -> bool {
+            if shown != self.shown {
+                self.shown = shown;
+                self.at = std::time::Instant::now();
+            }
+            self.at.elapsed() >= Duration::from_millis(300)
+        }
+    }
+
+    /// Long enough to show several photos at the 30 s interval of [run_with_commands]
+    const SEVERAL_INTERVALS: Duration = Duration::from_secs(180);
+    const NO_STANDBY: Duration = Duration::from_secs(300);
+
+    #[test]
+    fn when_paused_the_photo_stays_on_screen() {
+        let commands = Commands::new();
+        let sender = commands.sender();
+        let mut sdl_stub = MockSdl::new().with_default_expectations();
+        let displayed_at = record_displayed_photos(&mut sdl_stub);
+        let photos = Arc::clone(&displayed_at);
+        let end = START_TIME + SEVERAL_INTERVALS;
+        let mut paused = false;
+        let mut settle = Settle::new();
+        sdl_stub.expect_handle_quit_event().returning(move || {
+            let shown = photos.lock().unwrap().len();
+            match shown {
+                0 => (),
+                _ if MockClock::time() >= end => return Err(QuitEvent),
+                _ if !settle.ready(shown) => (),
+                _ => {
+                    if !paused {
+                        sender.send(Command::SetPaused(true)).unwrap();
+                        paused = true;
+                    }
+                    MockClock::advance(LOOP_SLEEP_DURATION);
+                }
+            }
+            std::thread::yield_now();
+            Ok(())
+        });
+
+        let result = run_with_commands(&mut sdl_stub, NO_STANDBY, Standby::disabled, commands);
+
+        assert!(result.is_err_and(|e| e.is::<QuitEvent>()));
+        let displayed_at = displayed_at.lock().unwrap();
+        assert_eq!(
+            displayed_at.len(),
+            1,
+            "no photo may follow once paused, was {displayed_at:?}"
+        );
+    }
+
+    #[test]
+    fn next_photo_while_paused_shows_one_photo_and_stays_paused() {
+        let commands = Commands::new();
+        let sender = commands.sender();
+        let mut sdl_stub = MockSdl::new().with_default_expectations();
+        let displayed_at = record_displayed_photos(&mut sdl_stub);
+        let photos = Arc::clone(&displayed_at);
+        let next_at = START_TIME + Duration::from_secs(60);
+        let end = START_TIME + SEVERAL_INTERVALS;
+        let (mut paused, mut asked) = (false, false);
+        let mut settle = Settle::new();
+        sdl_stub.expect_handle_quit_event().returning(move || {
+            let shown = photos.lock().unwrap().len();
+            match shown {
+                0 => (),
+                _ if MockClock::time() >= end => return Err(QuitEvent),
+                _ if !settle.ready(shown) => (),
+                _ => {
+                    if !paused {
+                        sender.send(Command::SetPaused(true)).unwrap();
+                        paused = true;
+                    }
+                    if !asked && MockClock::time() >= next_at {
+                        sender.send(Command::NextPhoto).unwrap();
+                        asked = true;
+                    }
+                    MockClock::advance(LOOP_SLEEP_DURATION);
+                }
+            }
+            std::thread::yield_now();
+            Ok(())
+        });
+
+        let result = run_with_commands(&mut sdl_stub, NO_STANDBY, Standby::disabled, commands);
+
+        assert!(result.is_err_and(|e| e.is::<QuitEvent>()));
+        let displayed_at = displayed_at.lock().unwrap();
+        assert_eq!(
+            displayed_at.len(),
+            2,
+            "exactly one photo for the one request, was {displayed_at:?}"
+        );
+        assert!(displayed_at[1] >= next_at);
+    }
+
+    #[test]
+    fn with_the_display_mode_off_the_slideshow_pauses_and_next_photo_is_ignored() {
+        let mut sequence = Sequence::new();
+        let mut display_power = MockDisplayPower::new();
+        display_power
+            .expect_set()
+            .with(eq(PowerState::Standby))
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|_| Ok(()));
+        /* When dropped, since the frame ends switched off */
+        display_power
+            .expect_set()
+            .with(eq(PowerState::On))
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|_| Ok(()));
+        let commands = Commands::new();
+        let sender = commands.sender();
+        let mut sdl_stub = MockSdl::new().with_default_expectations();
+        let displayed_at = record_displayed_photos(&mut sdl_stub);
+        let photos = Arc::clone(&displayed_at);
+        let end = START_TIME + SEVERAL_INTERVALS;
+        let mut switched_off = false;
+        let mut settle = Settle::new();
+        sdl_stub.expect_handle_quit_event().returning(move || {
+            let shown = photos.lock().unwrap().len();
+            match shown {
+                0 => (),
+                _ if MockClock::time() >= end => return Err(QuitEvent),
+                _ if !settle.ready(shown) => (),
+                _ => {
+                    if !switched_off {
+                        sender
+                            .send(Command::SetDisplayMode(DisplayMode::Off))
+                            .unwrap();
+                        sender.send(Command::NextPhoto).unwrap();
+                        switched_off = true;
+                    }
+                    MockClock::advance(LOOP_SLEEP_DURATION);
+                }
+            }
+            std::thread::yield_now();
+            Ok(())
+        });
+
+        let result = run_with_commands(
+            &mut sdl_stub,
+            NO_STANDBY,
+            || Standby::display_only(Box::new(display_power)),
+            commands,
+        );
+
+        assert!(result.is_err_and(|e| e.is::<QuitEvent>()));
+        let displayed_at = displayed_at.lock().unwrap();
+        assert_eq!(
+            displayed_at.len(),
+            1,
+            "nothing may be shown on a display switched off, was {displayed_at:?}"
+        );
+    }
+
+    #[test]
+    fn a_changed_interval_paces_the_slideshow_from_then_on() {
+        let commands = Commands::new();
+        let sender = commands.sender();
+        let mut sdl_stub = MockSdl::new().with_default_expectations();
+        let displayed_at = record_displayed_photos(&mut sdl_stub);
+        let photos = Arc::clone(&displayed_at);
+        let end = START_TIME + SEVERAL_INTERVALS;
+        let mut changed = false;
+        let mut settle = Settle::new();
+        sdl_stub.expect_handle_quit_event().returning(move || {
+            let shown = photos.lock().unwrap().len();
+            match shown {
+                0 => (),
+                _ if MockClock::time() >= end => return Err(QuitEvent),
+                _ if !settle.ready(shown) => (),
+                _ => {
+                    if !changed {
+                        sender
+                            .send(Command::Set(
+                                Setting::PhotoChangeInterval,
+                                Duration::from_secs(100),
+                            ))
+                            .unwrap();
+                        changed = true;
+                    }
+                    MockClock::advance(LOOP_SLEEP_DURATION);
+                }
+            }
+            std::thread::yield_now();
+            Ok(())
+        });
+
+        let result = run_with_commands(&mut sdl_stub, NO_STANDBY, Standby::disabled, commands);
+
+        assert!(result.is_err_and(|e| e.is::<QuitEvent>()));
+        let displayed_at = displayed_at.lock().unwrap();
+        /* At 30 s, 180 s would have fitted six photos; at 100 s it fits two */
+        assert_eq!(displayed_at.len(), 2, "was {displayed_at:?}");
+    }
+
     /// Runs the slideshow against a Synology backend that always has photos to offer, so that the
     /// test only observes what standby does to the pacing
     /// A panic in the fetching thread used to leave the main loop waiting for a photo that could
@@ -1253,6 +1530,7 @@ mod tests {
                 "1.2.3",
                 &MockEnv::default().with_default_expectations(),
                 Standby::disabled(),
+                Commands::new(),
             )
         }));
 
@@ -1266,6 +1544,16 @@ mod tests {
         sdl: &mut MockSdl,
         standby_timeout: Duration,
         standby: impl FnOnce() -> Standby,
+    ) -> Result<()> {
+        run_with_commands(sdl, standby_timeout, standby, Commands::new())
+    }
+
+    /// Like [run_with_standby], with a command channel the test can send through while it runs
+    fn run_with_commands(
+        sdl: &mut MockSdl,
+        standby_timeout: Duration,
+        standby: impl FnOnce() -> Standby,
+        commands: Commands,
     ) -> Result<()> {
         const SHARE_LINK: &str = "http://fake.dsm.addr/aa/sharing/FakeSharingId";
         const DISPLAY_INTERVAL: u64 = 30;
@@ -1313,6 +1601,7 @@ mod tests {
             "1.2.3",
             &MockEnv::default().with_default_expectations(),
             standby(),
+            commands,
         )
     }
 

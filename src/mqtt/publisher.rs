@@ -9,7 +9,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::{diagnostics, frame_state, standby::Motion};
+use crate::{
+    diagnostics, frame_state,
+    frame_state::{Command, DisplayMode, Setting},
+    standby::Motion,
+};
 
 /// How often the diagnostic sensors are published. They change slowly, and every message costs
 /// airtime on the frame's Wi-Fi.
@@ -53,6 +57,8 @@ pub struct Device {
 
 #[derive(Clone, Debug)]
 struct Topics {
+    /// Everything of this frame's own is under here
+    base: String,
     discovery: String,
     home_assistant_status: String,
     availability: String,
@@ -67,6 +73,7 @@ impl Topics {
     fn new(discovery_prefix: &str, device_id: &str) -> Self {
         let base = format!("syno-photo-frame/{device_id}");
         Self {
+            base: base.clone(),
             discovery: format!("{discovery_prefix}/device/{device_id}/config"),
             home_assistant_status: format!("{discovery_prefix}/status"),
             availability: format!("{base}/availability"),
@@ -77,6 +84,30 @@ impl Topics {
             diagnostics: format!("{base}/diagnostics"),
         }
     }
+
+    /// Where a control's state is published
+    fn state(&self, control: &str) -> String {
+        format!("{}/{control}", self.base)
+    }
+
+    /// Where Home Assistant sends a control's commands
+    fn command(&self, control: &str) -> String {
+        format!("{}/{control}/set", self.base)
+    }
+}
+
+const DISPLAY_MODE: &str = "display_mode";
+const PAUSED: &str = "paused";
+const NEXT_PHOTO: &str = "next_photo";
+const PRESS: &str = "PRESS";
+
+/// A setting's name in topics and in Home Assistant
+const fn setting_control(setting: Setting) -> (&'static str, &'static str) {
+    match setting {
+        Setting::MotionHold => ("motion_hold", "Hold time"),
+        Setting::StandbyTimeout => ("standby_timeout", "Standby timeout"),
+        Setting::PhotoChangeInterval => ("interval", "Interval"),
+    }
 }
 
 /// What was last sent, so that states are only published when they change
@@ -86,6 +117,9 @@ struct Published {
     motion_available: Option<bool>,
     display_on: Option<bool>,
     stalled: Option<bool>,
+    display_mode: Option<DisplayMode>,
+    paused: Option<bool>,
+    settings: Option<frame_state::Settings>,
 }
 
 pub struct Publisher {
@@ -93,9 +127,12 @@ pub struct Publisher {
     topics: Topics,
     has_motion_sensor: bool,
     published: Published,
-    /// When the display was last seen to come on, which a stall is measured against as well: a
-    /// frame waking from standby has an old photo on screen for a moment, and that is not a stall
-    display_on_since: Option<Instant>,
+    /// The settings the frame was started with
+    command_line: frame_state::Settings,
+    /// Since when the slideshow has been running, i.e. the display on and not paused, which a
+    /// stall is measured against as well: a frame waking from standby or resuming from a pause has
+    /// an old photo on screen for a moment, and that is not a stall
+    watching_since: Option<Instant>,
     next_diagnostics: Instant,
     /// When to send discovery and every state again, after Home Assistant came back online
     republish_at: Option<Instant>,
@@ -108,14 +145,22 @@ pub struct Reading<'a> {
 }
 
 impl Publisher {
-    pub fn new(device: Device, discovery_prefix: &str, has_motion_sensor: bool) -> Self {
+    /// `command_line` are the settings the frame was started with, which a setting from Home
+    /// Assistant is reported against
+    pub fn new(
+        device: Device,
+        discovery_prefix: &str,
+        has_motion_sensor: bool,
+        command_line: frame_state::Settings,
+    ) -> Self {
         let topics = Topics::new(discovery_prefix, &device.id);
         Self {
             device,
             topics,
             has_motion_sensor,
             published: Published::default(),
-            display_on_since: None,
+            command_line,
+            watching_since: None,
             next_diagnostics: Instant::now(),
             republish_at: None,
         }
@@ -124,6 +169,75 @@ impl Publisher {
     /// The topic Home Assistant announces itself on, which the frame subscribes to
     pub fn home_assistant_status_topic(&self) -> &str {
         &self.topics.home_assistant_status
+    }
+
+    /// The topics Home Assistant sends commands on, as one subscription
+    pub fn command_topic_filter(&self) -> String {
+        self.topics.command("+")
+    }
+
+    /// Turns a command from Home Assistant into one for the frame, or [None] for anything that
+    /// makes no sense. `retained` is true for a command the broker kept from before the frame
+    /// started, which is how a setting made in Home Assistant survives a restart.
+    pub fn on_command(&mut self, topic: &str, payload: &[u8], retained: bool) -> Option<Command> {
+        let control = topic
+            .strip_prefix(self.topics.base.as_str())
+            .and_then(|rest| rest.strip_prefix('/'))
+            .and_then(|rest| rest.strip_suffix("/set"))?;
+        let payload = String::from_utf8_lossy(payload);
+        let payload = payload.trim();
+
+        if let Some(setting) = self
+            .settings_offered()
+            .find(|setting| setting_control(*setting).0 == control)
+        {
+            let Some(value) = seconds(payload, setting) else {
+                log::warn!("Ignoring {payload:?} for {control}: not a whole number in range");
+                return None;
+            };
+            let name = setting_control(setting).1;
+            let command_line = self.command_line.get(setting).as_secs();
+            if retained {
+                log::info!(
+                    "{name} is {} s as set in Home Assistant; {} {command_line} s does not apply",
+                    value.as_secs(),
+                    setting.option(),
+                );
+            } else {
+                log::info!("{name} set to {} s from Home Assistant", value.as_secs());
+            }
+            return Some(Command::Set(setting, value));
+        }
+
+        let command = match control {
+            DISPLAY_MODE => DisplayMode::from_name(payload).map(Command::SetDisplayMode),
+            PAUSED => match payload {
+                ON => Some(Command::SetPaused(true)),
+                OFF => Some(Command::SetPaused(false)),
+                _ => None,
+            },
+            NEXT_PHOTO => (payload == PRESS).then_some(Command::NextPhoto),
+            _ => None,
+        };
+        match command {
+            None => log::warn!("Ignoring {payload:?} for {control}"),
+            /* Kept by the broker from some earlier session. The display mode and the pause start
+             * afresh with every run, so that a frame left dark by a forgotten "off" is not dark
+             * again after a restart. */
+            Some(_) if retained => {
+                log::info!("Ignoring a kept {payload:?} for {control}: it starts afresh every run");
+                return None;
+            }
+            Some(command) => log::info!("{command:?} from Home Assistant"),
+        }
+        command
+    }
+
+    /// The settings Home Assistant may change. The motion sensor's only with a motion sensor.
+    fn settings_offered(&self) -> impl Iterator<Item = Setting> + '_ {
+        Setting::ALL
+            .into_iter()
+            .filter(|setting| self.has_motion_sensor || *setting == Setting::PhotoChangeInterval)
     }
 
     /// The message the broker publishes when the frame drops off without saying goodbye
@@ -181,10 +295,10 @@ impl Publisher {
             }
         }
 
-        if frame.display_on {
-            self.display_on_since.get_or_insert(now);
+        if frame.display_on && !frame.paused {
+            self.watching_since.get_or_insert(now);
         } else {
-            self.display_on_since = None;
+            self.watching_since = None;
         }
         if self.published.display_on != Some(frame.display_on) {
             self.published.display_on = Some(frame.display_on);
@@ -192,6 +306,31 @@ impl Publisher {
                 &self.topics.display,
                 on_off(frame.display_on),
             ));
+        }
+
+        if self.published.display_mode != Some(frame.display_mode) {
+            self.published.display_mode = Some(frame.display_mode);
+            messages.push(Message::retained(
+                &self.topics.state(DISPLAY_MODE),
+                frame.display_mode.name(),
+            ));
+        }
+        if self.published.paused != Some(frame.paused) {
+            self.published.paused = Some(frame.paused);
+            messages.push(Message::retained(
+                &self.topics.state(PAUSED),
+                on_off(frame.paused),
+            ));
+        }
+        let before = self.published.settings.replace(frame.settings);
+        for setting in self.settings_offered() {
+            let value = frame.settings.get(setting);
+            if before.map(|before| before.get(setting)) != Some(value) {
+                messages.push(Message::retained(
+                    &self.topics.state(setting_control(setting).0),
+                    value.as_secs().to_string(),
+                ));
+            }
         }
 
         let stalled = self.is_stalled(now, reading);
@@ -216,16 +355,17 @@ impl Publisher {
     }
 
     /// The frame has stopped changing photos without anybody asking it to. Not while the display
-    /// is off, and not before the first photo, which on a fresh album can take minutes.
+    /// is off or the slideshow paused, and not before the first photo, which on a fresh album can
+    /// take minutes.
     fn is_stalled(&self, now: Instant, reading: &Reading) -> bool {
         let limit = reading.frame.settings.photo_change_interval * STALL_INTERVALS;
         let Some(last_photo) = &reading.diagnostics.last_photo_shown else {
             return false;
         };
-        let Some(display_on_since) = self.display_on_since else {
+        let Some(watching_since) = self.watching_since else {
             return false;
         };
-        last_photo.ago > limit && now.saturating_duration_since(display_on_since) > limit
+        last_photo.ago > limit && now.saturating_duration_since(watching_since) > limit
     }
 
     fn discovery_payload(&self) -> Value {
@@ -292,6 +432,48 @@ impl Publisher {
                 json!({ "device_class": "data_size", "unit_of_measurement": "B" }),
             ),
         });
+        components[DISPLAY_MODE] = json!({
+            "p": "select",
+            "name": "Display mode",
+            "unique_id": unique_id(DISPLAY_MODE),
+            "options": DisplayMode::ALL.map(DisplayMode::name),
+            "command_topic": self.topics.command(DISPLAY_MODE),
+            "state_topic": self.topics.state(DISPLAY_MODE),
+        });
+        components[PAUSED] = json!({
+            "p": "switch",
+            "name": "Paused",
+            "unique_id": unique_id(PAUSED),
+            "command_topic": self.topics.command(PAUSED),
+            "state_topic": self.topics.state(PAUSED),
+        });
+        components[NEXT_PHOTO] = json!({
+            "p": "button",
+            "name": "Next photo",
+            "unique_id": unique_id(NEXT_PHOTO),
+            "command_topic": self.topics.command(NEXT_PHOTO),
+        });
+        for setting in self.settings_offered() {
+            let (control, name) = setting_control(setting);
+            let range = setting.seconds();
+            components[control] = json!({
+                "p": "number",
+                "name": name,
+                "unique_id": unique_id(control),
+                "command_topic": self.topics.command(control),
+                "state_topic": self.topics.state(control),
+                "min": range.start(),
+                "max": range.end(),
+                "step": 1,
+                "mode": "box",
+                "unit_of_measurement": "s",
+                "device_class": "duration",
+                "entity_category": "config",
+                /* Kept by the broker, so that a value set in Home Assistant is replayed to the
+                 * frame when it starts, and wins over the command line */
+                "retain": true,
+            });
+        }
         if self.has_motion_sensor {
             components["motion"] = json!({
                 "p": "binary_sensor",
@@ -342,6 +524,20 @@ fn diagnostics_payload(snapshot: &diagnostics::Snapshot) -> Value {
     })
 }
 
+/// A setting from Home Assistant: a whole number of seconds in the setting's range. Home Assistant
+/// may send "60.0" for 60.
+fn seconds(payload: &str, setting: Setting) -> Option<Duration> {
+    let value: f64 = payload.parse().ok()?;
+    if !value.is_finite() || value.fract() != 0.0 || value < 0.0 {
+        return None;
+    }
+    let seconds = value as u64;
+    setting
+        .seconds()
+        .contains(&seconds)
+        .then(|| Duration::from_secs(seconds))
+}
+
 fn on_off(on: bool) -> &'static str {
     if on { ON } else { OFF }
 }
@@ -358,10 +554,16 @@ mod tests {
 
     use crate::{
         diagnostics::{AgedEvent, MirrorReport},
-        frame_state::Settings,
+        frame_state::{Command, DisplayMode, Setting, Settings},
     };
 
     const INTERVAL: Duration = Duration::from_secs(30);
+
+    const SETTINGS: Settings = Settings {
+        motion_hold: Duration::ZERO,
+        standby_timeout: Duration::from_secs(300),
+        photo_change_interval: INTERVAL,
+    };
 
     fn device() -> Device {
         Device {
@@ -372,19 +574,22 @@ mod tests {
     }
 
     fn publisher(has_motion_sensor: bool) -> Publisher {
-        Publisher::new(device(), "homeassistant", has_motion_sensor)
+        Publisher::new(device(), "homeassistant", has_motion_sensor, SETTINGS)
     }
 
     fn frame(motion: Option<Motion>, display_on: bool) -> frame_state::Snapshot {
         frame_state::Snapshot {
             motion,
             display_on,
-            settings: Settings {
-                motion_hold: Duration::ZERO,
-                standby_timeout: Duration::from_secs(300),
-                photo_change_interval: INTERVAL,
-            },
+            display_mode: DisplayMode::Automatic,
+            paused: false,
+            settings: SETTINGS,
         }
+    }
+
+    fn paused(mut frame: frame_state::Snapshot) -> frame_state::Snapshot {
+        frame.paused = true;
+        frame
     }
 
     fn diagnostics(last_photo_ago: Option<Duration>) -> diagnostics::Snapshot {
@@ -832,5 +1037,244 @@ mod tests {
         let expected = Message::retained("syno-photo-frame/display/availability", "offline");
         assert_eq!(publisher.last_will(), expected);
         assert_eq!(publisher.on_stopping(), expected);
+    }
+
+    /* Controls */
+
+    fn connected(has_motion_sensor: bool) -> (Publisher, Vec<Message>) {
+        let mut publisher = publisher(has_motion_sensor);
+        let motion = has_motion_sensor.then(clear).flatten();
+        let messages = connect(
+            &mut publisher,
+            Instant::now(),
+            &frame(motion, true),
+            &diagnostics(None),
+        );
+        (publisher, messages)
+    }
+
+    #[test]
+    fn the_controls_are_announced() {
+        let (_, messages) = connected(true);
+        let components = &discovery(&messages)["cmps"];
+
+        let display_mode = &components["display_mode"];
+        assert_eq!(display_mode["p"], "select");
+        assert_eq!(display_mode["options"], json!(["Automatic", "On", "Off"]));
+        assert_eq!(
+            display_mode["command_topic"],
+            "syno-photo-frame/display/display_mode/set"
+        );
+        assert_eq!(components["paused"]["p"], "switch");
+        assert_eq!(components["next_photo"]["p"], "button");
+        assert_eq!(
+            components["next_photo"]["command_topic"],
+            "syno-photo-frame/display/next_photo/set"
+        );
+    }
+
+    #[test]
+    fn the_settings_are_numbers_kept_on_the_broker_within_their_ranges() {
+        let (_, messages) = connected(true);
+        let components = &discovery(&messages)["cmps"];
+
+        let interval = &components["interval"];
+        assert_eq!(interval["p"], "number");
+        assert_eq!(interval["min"], 5);
+        assert_eq!(interval["max"], 3600);
+        assert_eq!(interval["unit_of_measurement"], "s");
+        assert_eq!(interval["entity_category"], "config");
+        assert_eq!(
+            interval["retain"], true,
+            "a value set in Home Assistant has to survive the frame's restart"
+        );
+        assert_eq!(components["motion_hold"]["min"], 0);
+        assert_eq!(components["motion_hold"]["max"], 600);
+        assert_eq!(components["standby_timeout"]["max"], 3600);
+    }
+
+    #[test]
+    fn without_a_motion_sensor_only_the_interval_is_a_setting() {
+        let (_, messages) = connected(false);
+        let components = &discovery(&messages)["cmps"];
+
+        assert!(components.get("interval").is_some());
+        assert!(components.get("motion_hold").is_none());
+        assert!(components.get("standby_timeout").is_none());
+        assert!(
+            components.get("display_mode").is_some(),
+            "the display can still be switched"
+        );
+    }
+
+    #[test]
+    fn the_controls_report_their_state() {
+        let (_, messages) = connected(true);
+
+        assert_eq!(
+            payload_on(&messages, "syno-photo-frame/display/display_mode"),
+            Some("Automatic")
+        );
+        assert_eq!(
+            payload_on(&messages, "syno-photo-frame/display/paused"),
+            Some("OFF")
+        );
+        assert_eq!(
+            payload_on(&messages, "syno-photo-frame/display/interval"),
+            Some("30")
+        );
+        assert_eq!(
+            payload_on(&messages, "syno-photo-frame/display/standby_timeout"),
+            Some("300")
+        );
+        assert_eq!(
+            payload_on(&messages, "syno-photo-frame/display/motion_hold"),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn a_changed_control_is_published_when_it_changes() {
+        let (mut publisher, _) = connected(true);
+        let mut changed = frame(clear(), true);
+        changed.display_mode = DisplayMode::Off;
+        changed.settings.photo_change_interval = Duration::from_secs(60);
+
+        let messages = tick(&mut publisher, Instant::now(), &changed, &diagnostics(None));
+
+        assert_eq!(
+            payload_on(&messages, "syno-photo-frame/display/display_mode"),
+            Some("Off")
+        );
+        assert_eq!(
+            payload_on(&messages, "syno-photo-frame/display/interval"),
+            Some("60")
+        );
+        assert!(payload_on(&messages, "syno-photo-frame/display/paused").is_none());
+    }
+
+    #[test]
+    fn commands_are_listened_for_under_the_frame_s_own_topics() {
+        let (publisher, _) = connected(true);
+
+        assert_eq!(
+            publisher.command_topic_filter(),
+            "syno-photo-frame/display/+/set"
+        );
+    }
+
+    fn command(publisher: &mut Publisher, control: &str, payload: &str) -> Option<Command> {
+        publisher.on_command(
+            &format!("syno-photo-frame/display/{control}/set"),
+            payload.as_bytes(),
+            false,
+        )
+    }
+
+    #[test]
+    fn commands_from_home_assistant_become_commands_to_the_frame() {
+        let (mut publisher, _) = connected(true);
+
+        assert_eq!(
+            command(&mut publisher, "display_mode", "Off"),
+            Some(Command::SetDisplayMode(DisplayMode::Off))
+        );
+        assert_eq!(
+            command(&mut publisher, "paused", "ON"),
+            Some(Command::SetPaused(true))
+        );
+        assert_eq!(
+            command(&mut publisher, "paused", "OFF"),
+            Some(Command::SetPaused(false))
+        );
+        assert_eq!(
+            command(&mut publisher, "next_photo", "PRESS"),
+            Some(Command::NextPhoto)
+        );
+        assert_eq!(
+            command(&mut publisher, "interval", "60"),
+            Some(Command::Set(
+                Setting::PhotoChangeInterval,
+                Duration::from_secs(60)
+            ))
+        );
+        assert_eq!(
+            command(&mut publisher, "motion_hold", "45.0"),
+            Some(Command::Set(Setting::MotionHold, Duration::from_secs(45))),
+            "Home Assistant may send a whole number with a decimal point"
+        );
+    }
+
+    #[test]
+    fn commands_that_make_no_sense_are_ignored() {
+        let (mut publisher, _) = connected(true);
+
+        for (control, payload) in [
+            ("display_mode", "off"),
+            ("paused", "yes"),
+            ("next_photo", "PUSH"),
+            ("interval", "4"),
+            ("interval", "3601"),
+            ("interval", "12.5"),
+            ("interval", "soon"),
+            ("standby_timeout", "-10"),
+            ("brightness", "50"),
+        ] {
+            assert_eq!(
+                command(&mut publisher, control, payload),
+                None,
+                "{control} {payload} must be ignored"
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_motion_sensor_its_settings_are_not_taken() {
+        let (mut publisher, _) = connected(false);
+
+        assert_eq!(command(&mut publisher, "motion_hold", "30"), None);
+        assert_eq!(command(&mut publisher, "standby_timeout", "60"), None);
+    }
+
+    #[test]
+    fn there_is_no_stall_while_paused() {
+        let mut publisher = publisher(true);
+        let start = Instant::now();
+        let on = paused(frame(clear(), true));
+        connect(&mut publisher, start, &on, &diagnostics(None));
+
+        assert!(!stalled_after(
+            &mut publisher,
+            start + INTERVAL * 100,
+            &on,
+            Some(INTERVAL * 100)
+        ));
+    }
+
+    #[test]
+    fn resuming_with_an_old_photo_on_screen_is_not_a_stall() {
+        let mut publisher = publisher(true);
+        let start = Instant::now();
+        connect(
+            &mut publisher,
+            start,
+            &paused(frame(clear(), true)),
+            &diagnostics(None),
+        );
+        let resumed_at = start + INTERVAL * 100;
+        let on = frame(clear(), true);
+
+        assert!(!stalled_after(
+            &mut publisher,
+            resumed_at,
+            &on,
+            Some(INTERVAL * 100)
+        ));
+        assert!(stalled_after(
+            &mut publisher,
+            resumed_at + INTERVAL * 3 + Duration::from_secs(1),
+            &on,
+            Some(INTERVAL * 103 + Duration::from_secs(1))
+        ));
     }
 }

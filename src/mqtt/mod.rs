@@ -4,7 +4,8 @@
 //! asking it for the next event -- and turns what arrives into a few [Control] messages.
 //! `mqtt-publish` decides what to send: it reads the [FrameState] and the [Diagnostics] a few times
 //! a second and hands the [Publisher]'s messages to the client without ever waiting on it. A broker
-//! that is down, slow or gone therefore costs the slideshow nothing.
+//! that is down, slow or gone therefore costs the slideshow nothing. Commands from Home Assistant
+//! take the same way in reverse, and reach the slideshow loop as [Command]s.
 
 mod publisher;
 
@@ -22,7 +23,7 @@ use rumqttc::{Client, Event, LastWill, MqttOptions, Outgoing, Packet, QoS};
 
 use crate::{
     diagnostics::{Diagnostics, MQTT},
-    frame_state::FrameState,
+    frame_state::{Command, FrameState},
     http::Url,
 };
 
@@ -67,6 +68,12 @@ pub struct Config {
 enum Control {
     Connected,
     HomeAssistantOnline,
+    /// A message on one of the frame's command topics
+    Command {
+        topic: String,
+        payload: Vec<u8>,
+        retained: bool,
+    },
     Stop,
 }
 
@@ -91,11 +98,14 @@ pub fn start(
     config: Config,
     frame_state: Arc<FrameState>,
     diagnostics: Arc<Diagnostics>,
+    commands: mpsc::Sender<Command>,
 ) -> Result<Mqtt> {
+    /* Read before any command can have changed them, so these are the command line's values */
     let publisher = Publisher::new(
         config.device.clone(),
         &config.discovery_prefix,
         config.has_motion_sensor,
+        frame_state.snapshot().settings,
     );
 
     let mut options = MqttOptions::new(
@@ -148,6 +158,15 @@ pub fn start(
                     {
                         let _ = connection_control.send(Control::HomeAssistantOnline);
                     }
+                    Ok(Event::Incoming(Packet::Publish(publish)))
+                        if publish.topic != home_assistant_status =>
+                    {
+                        let _ = connection_control.send(Control::Command {
+                            topic: publish.topic,
+                            payload: publish.payload.to_vec(),
+                            retained: publish.retain,
+                        });
+                    }
                     Ok(Event::Outgoing(Outgoing::Disconnect)) => {
                         let _ = gone_sender.send(());
                         return;
@@ -180,6 +199,7 @@ pub fn start(
                 &control_receiver,
                 &frame_state,
                 &diagnostics,
+                &commands,
             )
         })?;
 
@@ -195,14 +215,22 @@ fn publish_loop(
     control: &mpsc::Receiver<Control>,
     frame_state: &FrameState,
     diagnostics: &Diagnostics,
+    commands: &mpsc::Sender<Command>,
 ) {
     let read = || (frame_state.snapshot(), diagnostics.snapshot());
     loop {
         let messages = match control.recv_timeout(TICK) {
             Ok(Control::Connected) => {
-                let topic = publisher.home_assistant_status_topic().to_string();
-                if let Err(error) = client.try_subscribe(topic, QoS::AtLeastOnce) {
-                    log::warn!("Cannot subscribe to Home Assistant's status: {error}");
+                /* Again on every connect: the session is a clean one, so the broker has forgotten
+                 * any earlier subscription. Retained commands -- settings made in Home Assistant
+                 * -- arrive straight after. */
+                for topic in [
+                    publisher.home_assistant_status_topic().to_string(),
+                    publisher.command_topic_filter(),
+                ] {
+                    if let Err(error) = client.try_subscribe(&topic, QoS::AtLeastOnce) {
+                        log::warn!("Cannot subscribe to {topic}: {error}");
+                    }
                 }
                 let (frame, diagnostics) = read();
                 publisher.on_connected(
@@ -215,6 +243,16 @@ fn publish_loop(
             }
             Ok(Control::HomeAssistantOnline) => {
                 publisher.on_home_assistant_online(Instant::now(), republish_delay());
+                continue;
+            }
+            Ok(Control::Command {
+                topic,
+                payload,
+                retained,
+            }) => {
+                if let Some(command) = publisher.on_command(&topic, &payload, retained) {
+                    let _ = commands.send(command);
+                }
                 continue;
             }
             Ok(Control::Stop) | Err(RecvTimeoutError::Disconnected) => {

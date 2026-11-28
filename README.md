@@ -531,6 +531,26 @@ Assistant side beyond the broker. The device has:
   copy of it. These are ages rather than dates on purpose: a Raspberry
   Pi has no clock that survives a power cut.
 
+It can also be controlled from there:
+
+- **Display mode**: *Automatic* follows the motion sensor (and keeps the
+  display on without one), *On* and *Off* hold the display on or off
+  whatever the sensor says. Off pauses the slideshow, the same as when
+  nobody is around. The frame always starts in Automatic, so a
+  forgotten Off cannot leave it dark after a restart. Switching uses
+  `--display-power-command` (see [Motion Sensor](#motion-sensor)), which
+  works without a sensor too.
+- **Paused**: keeps the current photo on screen with the display on.
+  Off again after a restart.
+- **Next photo**: shows the next photo now; while paused, it shows one
+  and stays paused. Ignored while the display is off.
+- **Interval**, and with a motion sensor **Hold time** and **Standby
+  timeout**: the same settings as `--interval`, `--motion-hold` and
+  `--motion-sensor-timeout`, within the same limits. A value set in Home
+  Assistant is kept by the broker and wins over the command line, also
+  after a restart. The frame logs it when it starts, so to go back to
+  the command line's value, set it in Home Assistant.
+
 The whole device shows as unavailable when the frame crashes or loses
 its network, within about 45 seconds.
 

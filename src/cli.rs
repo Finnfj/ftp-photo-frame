@@ -7,7 +7,7 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 use anyhow::{Result, bail};
 use clap::{ValueEnum, builder::TypedValueParser as _};
 
-use crate::http::Url;
+use crate::{frame_state::Setting, http::Url};
 
 /// Synology Photos, Immich or FTP album fullscreen slideshow
 ///
@@ -108,7 +108,7 @@ pub struct Cli {
         value_parser = try_parse_motion_hold)]
     pub motion_hold: Duration,
 
-    /// Command switching the display on and off. Requires --motion-sensor-gpio
+    /// Command switching the display on and off. Requires --motion-sensor-gpio or --mqtt-broker
     ///
     /// The {state} placeholder is replaced with 1 to switch the display on, and with 0 to switch it
     /// to standby. The command is executed directly rather than through a shell, so anything more
@@ -292,11 +292,11 @@ fn try_parse_web_password(arg: &str) -> Result<String> {
 const MIN_SENSIBLE_PASSWORD_LENGTH: usize = 8;
 
 fn try_parse_duration(arg: &str) -> Result<Duration> {
-    try_parse_seconds(arg, 5..=3600)
+    try_parse_seconds(arg, Setting::PhotoChangeInterval.seconds())
 }
 
 fn try_parse_motion_hold(arg: &str) -> Result<Duration> {
-    try_parse_seconds(arg, 0..=600)
+    try_parse_seconds(arg, Setting::MotionHold.seconds())
 }
 
 fn try_parse_seconds(arg: &str, range: std::ops::RangeInclusive<u64>) -> Result<Duration> {

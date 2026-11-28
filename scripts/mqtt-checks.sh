@@ -5,8 +5,9 @@
 #
 # What it covers is what the unit tests in src/mqtt cannot: a real broker in between. The frame
 # starting before the broker, discovery and states arriving, Home Assistant's birth message, a
-# broker restart, the status page, a clean exit saying goodbye, and a killed frame leaving its last
-# will behind.
+# broker restart, the status page, the controls -- display mode, pause, next photo and a setting
+# the broker keeps across a restart -- a clean exit saying goodbye, and a killed frame leaving its
+# last will behind.
 #
 #   BIN     the frame binary, built with --features mqtt,web (default target/debug/syno-photo-frame)
 #   PYTHON  a python3 that can import pyftpdlib (default python3)
@@ -103,14 +104,30 @@ start_subscriber() {
   SUB=$!
 }
 
+# Stands in for vcgencmd: records what the frame asked the display to do
+cat >"$WORK/display-power" <<EOF
+#!/bin/sh
+echo "\$1" >>"$WORK/power.log"
+EOF
+chmod +x "$WORK/display-power"
+touch "$WORK/power.log"
+
 start_frame() { # log name
   SDL_VIDEODRIVER=dummy SYNO_PHOTO_FRAME_PASSWORD=testerpass \
     SYNO_PHOTO_FRAME_MQTT_PASSWORD=$PASS SYNO_PHOTO_FRAME_WEB_PASSWORD=$PASS RUST_LOG=info \
     "$BIN" "ftp://tester@127.0.0.1:$FTP_PORT/Photos" --mirror-dir "$WORK/mirror" \
     --disable-update-check --interval 5 --transition none --web-bind "127.0.0.1:$WEB_PORT" \
+    --display-power-command "$WORK/display-power {state}" \
     --mqtt-broker "mqtt://127.0.0.1:$BROKER_PORT" --mqtt-user $USER_NAME \
     --mqtt-device-id $DEVICE >"$WORK/frame-$1.log" 2>&1 &
   FRAME=$!
+}
+
+send() { # control payload [extra mosquitto_pub options]
+  local control=$1 payload=$2
+  shift 2
+  mosquitto_pub -h 127.0.0.1 -p $BROKER_PORT -u $USER_NAME -P $PASS \
+    -t "$BASE/$control/set" -m "$payload" "$@"
 }
 
 # Polls a condition once a second for up to the given number of seconds
@@ -136,14 +153,26 @@ arrives() { # mark topic payload
 any_on() { # mark topic
   [ -n "$(payload_after "$1" "$2")" ]
 }
+# The latest payload on a topic after the given mark, for a value that may pass through others
+settles_at() { # mark topic payload
+  [ "$(tail -n +$(($1 + 1)) "$WORK/messages.log" | awk -v t="$2" '$1 == t { sub(/^[^ ]+ /, ""); last = $0 } END { print last }')" = "$3" ]
+}
 
-mqtt_activity() {
-  curl -s --max-time 3 -u "frame:$PASS" "http://127.0.0.1:$WEB_PORT/api/status" | "$PYTHON" -c '
+status() { curl -s --max-time 3 -u "frame:$PASS" "http://127.0.0.1:$WEB_PORT/api/status"; }
+thread_activity() { # thread name
+  status | "$PYTHON" -c '
 import json, sys
 threads = json.load(sys.stdin).get("threads", [])
-print(next((t["doing"] for t in threads if t["name"] == "mqtt"), ""))' 2>/dev/null
+print(next((t["doing"] for t in threads if t["name"] == sys.argv[1]), ""))' "$1" 2>/dev/null
 }
-activity_says() { mqtt_activity | grep -q "$1"; }
+activity_says() { thread_activity mqtt | grep -q "$1"; }
+display_says() { thread_activity display | grep -q "$1"; }
+last_photo_age() {
+  status | "$PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["last_photo_shown_seconds_ago"])' 2>/dev/null
+}
+last_photo_older_than() { [ "$(last_photo_age)" -gt "$1" ] 2>/dev/null; }
+last_photo_at_most() { [ "$(last_photo_age)" -le "$1" ] 2>/dev/null; }
+power_was() { [ "$(tail -n 1 "$WORK/power.log")" = "$1" ]; }
 
 mirrored_all() {
   curl -s --max-time 3 -u "frame:$PASS" "http://127.0.0.1:$WEB_PORT/api/status" \
@@ -178,6 +207,13 @@ ok "every component has a platform and a unique ID" json_check "$config" \
 ok "without a motion sensor there is no motion entity" json_check "$config" '"motion" not in d["cmps"]'
 ok "the components point at the frame's availability" \
   json_check "$config" 'd["availability"][0]["topic"] == "syno-photo-frame/check/availability"'
+ok "the controls are announced" json_check "$config" \
+  'd["cmps"]["display_mode"]["p"] == "select" and d["cmps"]["paused"]["p"] == "switch" and d["cmps"]["next_photo"]["p"] == "button"'
+ok "the interval is a number the broker keeps" json_check "$config" \
+  'd["cmps"]["interval"]["p"] == "number" and d["cmps"]["interval"]["retain"] is True'
+ok "without a motion sensor its settings are not offered" json_check "$config" \
+  '"motion_hold" not in d["cmps"] and "standby_timeout" not in d["cmps"]'
+ok "the display mode starts as automatic" wait_until 3 arrives 0 "$BASE/display_mode" Automatic
 
 echo "--- Home Assistant comes online ---"
 ok "the album is mirrored" wait_until 30 mirrored_all
@@ -199,6 +235,38 @@ ok "the frame reconnects by itself" wait_until 20 activity_says "connected to"
 ok "and announces itself to the empty broker" wait_until 10 any_on "$before" "$DISCOVERY"
 ok "and says it is online again" wait_until 5 arrives "$before" "$BASE/availability" online
 
+echo "--- the controls ---"
+before=$(mark)
+send display_mode Off
+ok "display mode off is reported back" wait_until 5 arrives "$before" "$BASE/display_mode" Off
+ok "the display goes off" wait_until 5 arrives "$before" "$BASE/display" OFF
+ok "through the display power command" wait_until 3 power_was 0
+ok "the status page says why" wait_until 3 display_says "switched off on request"
+before=$(mark)
+send display_mode Automatic
+ok "back in automatic the display comes on again" wait_until 5 arrives "$before" "$BASE/display" ON
+ok "through the display power command, too" wait_until 3 power_was 1
+
+before=$(mark)
+send paused ON
+ok "pausing is reported back" wait_until 5 arrives "$before" "$BASE/paused" ON
+ok "the status page says it is paused" wait_until 5 display_says "paused on request"
+ok "the photo stays past its 5 s interval" wait_until 15 last_photo_older_than 7
+send next_photo PRESS
+ok "next photo shows one at once" wait_until 5 last_photo_at_most 2
+ok "and the frame stays paused" wait_until 3 display_says "paused on request"
+before=$(mark)
+send paused OFF
+ok "resuming is reported back" wait_until 5 arrives "$before" "$BASE/paused" OFF
+
+before=$(mark)
+send interval 60 -r
+ok "a new interval is reported back" wait_until 5 arrives "$before" "$BASE/interval" 60
+before=$(mark)
+send interval 4
+sleep 2
+ok "an interval out of range is ignored" test -z "$(payload_after "$before" "$BASE/interval")"
+
 echo "--- a clean exit says goodbye ---"
 before=$(mark)
 kill -TERM "$FRAME"
@@ -214,6 +282,13 @@ before=$(mark)
 start_frame B
 ok "a second frame connects" wait_until 20 activity_says "connected to"
 ok "and says it is online" wait_until 5 arrives "$before" "$BASE/availability" online
+# Settles rather than arrives: the frame announces the command line's 5 s on connecting, and the
+# kept command only reaches it a moment later
+ok "it takes the interval Home Assistant set over the command line" \
+  wait_until 5 settles_at "$before" "$BASE/interval" 60
+ok "and says so in its log" grep -q "Interval is 60 s as set in Home Assistant; --interval 5 s" "$WORK/frame-B.log"
+ok "but starts with the display mode automatic again" \
+  wait_until 3 arrives "$before" "$BASE/display_mode" Automatic
 before=$(mark)
 kill -KILL "$FRAME"
 wait "$FRAME" 2>/dev/null

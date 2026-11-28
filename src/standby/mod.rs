@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 
-use crate::frame_state::FrameState;
+use crate::frame_state::{DisplayMode, FrameState};
 pub use crate::standby::display_power::CommandDisplayPower;
 
 mod display_power;
@@ -82,8 +82,14 @@ pub fn new_motion_sensor(gpio_pin: u8) -> Result<Box<dyn MotionSensor>> {
     }
 }
 
-/// A motion sensor and a way to switch the display, ready to be started once the frame runs
-pub struct Standby(Option<(Box<dyn MotionSensor>, Box<dyn DisplayPower>)>);
+/// A way to switch the display, and usually a motion sensor to decide when, ready to be started
+/// once the frame runs
+pub struct Standby(Option<Parts>);
+
+struct Parts {
+    sensor: Option<Box<dyn MotionSensor>>,
+    display_power: Box<dyn DisplayPower>,
+}
 
 impl Standby {
     /// Never switches the display off
@@ -92,18 +98,46 @@ impl Standby {
     }
 
     pub fn new(sensor: Box<dyn MotionSensor>, display_power: Box<dyn DisplayPower>) -> Self {
-        Self(Some((sensor, display_power)))
+        Self(Some(Parts {
+            sensor: Some(sensor),
+            display_power,
+        }))
+    }
+
+    /// Switches the display only when the display mode says so, for a frame without a motion
+    /// sensor that is controlled from elsewhere
+    pub fn display_only(display_power: Box<dyn DisplayPower>) -> Self {
+        Self(Some(Parts {
+            sensor: None,
+            display_power,
+        }))
     }
 
     /// Whether there is a motion sensor at all, which decides whether motion is reported anywhere
     pub fn has_sensor(&self) -> bool {
-        self.0.is_some()
+        matches!(
+            &self.0,
+            Some(Parts {
+                sensor: Some(_),
+                ..
+            })
+        )
     }
 
-    /// Starts the motion thread, and hands back what the slideshow loop uses to switch the display
+    /// Starts the motion thread, if there is a sensor, and hands back what the slideshow loop uses
+    /// to switch the display
     pub fn start(self, frame_state: &Arc<FrameState>) -> Result<StandbySwitch> {
-        let Some((sensor, display_power)) = self.0 else {
+        let Some(Parts {
+            sensor,
+            display_power,
+        }) = self.0
+        else {
             return Ok(StandbySwitch::disabled());
+        };
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut switch = StandbySwitch::new(display_power, Arc::clone(frame_state));
+        let Some(sensor) = sensor else {
+            return Ok(switch);
         };
         let detector = MotionDetector::new(sensor);
         frame_state.set_motion(detector.motion());
@@ -114,23 +148,20 @@ impl Standby {
             std::thread::Builder::new()
                 .name("motion".to_string())
                 .spawn(move || sense_motion(detector, &thread_state))?;
-            Ok(StandbySwitch::new(display_power, Arc::clone(frame_state)))
         }
 
         /* The mock clock is kept per thread, so a motion thread under test would never see time
          * pass. Tests of the whole slideshow therefore have the slideshow loop poll the sensor
          * itself; the motion thread is only the loop in [sense_motion] around the same poll. */
         #[cfg(test)]
-        {
-            let mut switch = StandbySwitch::new(display_power, Arc::clone(frame_state));
-            if let Some(switching) = &mut switch.0 {
-                switching.inline = Some(InlinePolling {
-                    detector,
-                    last_poll: Instant::now(),
-                });
-            }
-            Ok(switch)
+        if let Some(switching) = &mut switch.0 {
+            switching.inline = Some(InlinePolling {
+                detector,
+                last_poll: Instant::now(),
+            });
         }
+
+        Ok(switch)
     }
 }
 
@@ -280,15 +311,22 @@ impl Switching {
         self.poll_inline(now);
 
         let snapshot = self.frame_state.snapshot();
-        let is_nobody_there = match snapshot.motion {
-            Some(Motion::Clear { since }) => now - since >= snapshot.settings.standby_timeout,
-            /* An unreadable sensor counts as motion, so that it leaves the display on */
-            Some(Motion::Detected | Motion::Unreadable) | None => false,
+        let wanted = match snapshot.display_mode {
+            DisplayMode::On => DisplayState::Awake,
+            DisplayMode::Off => DisplayState::Asleep,
+            DisplayMode::Automatic => match snapshot.motion {
+                Some(Motion::Clear { since })
+                    if now - since >= snapshot.settings.standby_timeout =>
+                {
+                    DisplayState::Asleep
+                }
+                /* An unreadable sensor counts as motion, so that it leaves the display on, and
+                 * without a sensor there is nothing to go to standby for */
+                _ => DisplayState::Awake,
+            },
         };
-        match (self.state, is_nobody_there) {
-            (DisplayState::Awake, true) => self.switch(DisplayState::Asleep),
-            (DisplayState::Asleep, false) => self.switch(DisplayState::Awake),
-            _ => (),
+        if wanted != self.state {
+            self.switch(wanted);
         }
         self.state
     }
@@ -330,7 +368,7 @@ mod tests {
     use mock_instant::thread_local::MockClock;
     use mockall::{Sequence, predicate::eq};
 
-    use crate::frame_state::Settings;
+    use crate::frame_state::{DisplayMode, Settings};
 
     const TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -624,5 +662,108 @@ mod tests {
         for _ in 0..5 {
             assert_eq!(frame.step(), DisplayState::Asleep);
         }
+    }
+
+    /* Display mode */
+
+    #[test]
+    fn with_the_display_mode_on_the_display_stays_on_without_motion() {
+        let mut display_power = MockDisplayPower::new();
+        display_power.expect_set().never();
+        let mut frame = Frame::new(motion_sensor(|| Ok(false)), display_power);
+        frame.frame_state.set_display_mode(DisplayMode::On);
+
+        assert_eq!(frame.run_until(TIMEOUT * 3), DisplayState::Awake);
+        assert!(
+            matches!(frame.motion(), Some(Motion::Clear { .. })),
+            "motion is still reported as it is"
+        );
+    }
+
+    #[test]
+    fn with_the_display_mode_off_the_display_goes_off_despite_motion() {
+        let mut display_power = MockDisplayPower::new();
+        expect_standby_once(&mut display_power);
+        expect_restore_on_drop(&mut display_power);
+        let mut frame = Frame::new(motion_sensor(|| Ok(true)), display_power);
+        frame.run_until(at(1_000));
+        assert_eq!(frame.motion(), Some(Motion::Detected));
+
+        frame.frame_state.set_display_mode(DisplayMode::Off);
+
+        assert_eq!(frame.step(), DisplayState::Asleep);
+        assert_eq!(frame.motion(), Some(Motion::Detected));
+        assert!(!frame.frame_state.snapshot().display_on);
+    }
+
+    #[test]
+    fn back_in_automatic_the_display_follows_motion_again() {
+        let mut sequence = Sequence::new();
+        let mut display_power = MockDisplayPower::new();
+        display_power
+            .expect_set()
+            .with(eq(PowerState::Standby))
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|_| Ok(()));
+        display_power
+            .expect_set()
+            .with(eq(PowerState::On))
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|_| Ok(()));
+        let mut frame = Frame::new(motion_sensor(|| Ok(true)), display_power);
+        frame.frame_state.set_display_mode(DisplayMode::Off);
+        assert_eq!(frame.run_until(at(1_000)), DisplayState::Asleep);
+
+        frame.frame_state.set_display_mode(DisplayMode::Automatic);
+
+        assert_eq!(frame.step(), DisplayState::Awake);
+    }
+
+    #[test]
+    fn without_a_sensor_the_display_is_on_unless_the_display_mode_is_off() {
+        let mut sequence = Sequence::new();
+        let mut display_power = MockDisplayPower::new();
+        display_power
+            .expect_set()
+            .with(eq(PowerState::Standby))
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|_| Ok(()));
+        display_power
+            .expect_set()
+            .with(eq(PowerState::On))
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|_| Ok(()));
+        MockClock::set_time(Duration::ZERO);
+        let frame_state = Arc::new(FrameState::new(settings(Duration::ZERO)));
+        let mut switch = Standby::display_only(Box::new(display_power))
+            .start(&frame_state)
+            .unwrap();
+
+        MockClock::advance(TIMEOUT * 3);
+        assert_eq!(switch.update(), DisplayState::Awake);
+        assert_eq!(frame_state.snapshot().motion, None);
+
+        frame_state.set_display_mode(DisplayMode::Off);
+        assert_eq!(switch.update(), DisplayState::Asleep);
+
+        frame_state.set_display_mode(DisplayMode::Automatic);
+        assert_eq!(switch.update(), DisplayState::Awake);
+    }
+
+    #[test]
+    fn only_a_frame_with_a_sensor_has_one() {
+        assert!(
+            Standby::new(
+                motion_sensor(|| Ok(false)),
+                Box::new(MockDisplayPower::new())
+            )
+            .has_sensor()
+        );
+        assert!(!Standby::display_only(Box::new(MockDisplayPower::new())).has_sensor());
+        assert!(!Standby::disabled().has_sensor());
     }
 }
