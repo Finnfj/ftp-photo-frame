@@ -99,6 +99,7 @@ where
     let current_image = show_welcome_screen(cli, sdl)?;
     let diagnostics = Arc::new(Diagnostics::new());
     let frame_state = Arc::new(FrameState::new(Settings::from_cli(cli)));
+    diagnostics.watch_frame(Arc::clone(&frame_state));
     let command_sender = commands.sender();
     let commands = commands.into_receiver();
     let has_motion_sensor = standby.has_sensor();

@@ -244,11 +244,19 @@ impl MotionDetector {
             || self
                 .last_movement
                 .is_some_and(|last_movement| now - last_movement < hold);
+        let was_detected = self.motion == Motion::Detected;
         self.motion = match (is_held, self.motion) {
             (true, _) => Motion::Detected,
             (false, Motion::Clear { since }) => Motion::Clear { since },
             (false, _) => Motion::Clear { since: now },
         };
+        /* Logged because nothing else on the frame says when motion came and went, and standby
+         * timing is worked out from exactly that. It changes at most every few seconds. */
+        match (was_detected, self.motion == Motion::Detected) {
+            (false, true) => log::info!("Motion detected"),
+            (true, false) => log::info!("Motion clear (hold time {} s)", hold.as_secs()),
+            _ => (),
+        }
         self.motion
     }
 }

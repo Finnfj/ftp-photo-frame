@@ -14,6 +14,7 @@ use crate::{
     diagnostics::{Diagnostics, Snapshot},
     ftp::FtpTransport,
     http::Url,
+    standby::Motion,
     web::{
         files::{Conflict, FtpFiles, PathRejected},
         thumbnails::Thumbnails,
@@ -384,6 +385,16 @@ fn status_json(snapshot: &Snapshot) -> serde_json::Value {
             "bulk_guard_tripped": mirror.bulk_guard_tripped,
             "out_of_space": mirror.out_of_space,
         })),
+        /* Whether anybody is there and what the display is doing, so that standby and a paused
+         * slideshow can be told from a stall here as well as in Home Assistant */
+        "motion": snapshot.frame.as_ref().and_then(|frame| frame.motion).map(|motion| match motion {
+            Motion::Detected => "detected",
+            Motion::Clear { .. } => "clear",
+            Motion::Unreadable => "unreadable",
+        }),
+        "display_on": snapshot.frame.as_ref().map(|frame| frame.display_on),
+        "display_mode": snapshot.frame.as_ref().map(|frame| frame.display_mode.name()),
+        "paused": snapshot.frame.as_ref().map(|frame| frame.paused),
     })
 }
 
@@ -960,6 +971,30 @@ mod tests {
 
         assert_eq!(response.status, 200, "an empty reading is still a reading");
         assert_eq!(body(&response)["album_photos"], serde_json::Value::Null);
+        assert_eq!(body(&response)["motion"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn handle_serves_motion_and_what_the_display_is_doing() {
+        use crate::frame_state::{DisplayMode, FrameState, Settings};
+        let state = state(MockFtpTransport::new());
+        let frame_state = Arc::new(FrameState::new(Settings {
+            motion_hold: Duration::ZERO,
+            standby_timeout: Duration::from_secs(300),
+            photo_change_interval: Duration::from_secs(30),
+        }));
+        frame_state.set_motion(Motion::Detected);
+        frame_state.set_display_mode(DisplayMode::Off);
+        frame_state.set_display_on(false);
+        frame_state.set_paused(true);
+        state.diagnostics.watch_frame(frame_state);
+
+        let body = body(&answer(&state, &request(Method::Get, "/api/status")));
+
+        assert_eq!(body["motion"], "detected");
+        assert_eq!(body["display_on"], false);
+        assert_eq!(body["display_mode"], "Off");
+        assert_eq!(body["paused"], true);
     }
 
     #[test]

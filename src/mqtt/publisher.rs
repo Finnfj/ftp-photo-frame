@@ -702,6 +702,7 @@ mod tests {
             album_photos: None,
             waiting_for_a_photo: false,
             mirror: None,
+            frame: None,
         }
     }
 
