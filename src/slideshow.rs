@@ -10,12 +10,12 @@ use bytes::Bytes;
 use chrono::Locale;
 
 use crate::{
+    album_changes::AlbumChanges,
     api_client::{ApiClient, PhotoNotFound},
     cli::{Order, SourceSize},
     diagnostics::Diagnostics,
     metadata::Metadata,
     rand::Random,
-    refresh::Refresh,
 };
 
 /// The album has no photos in it at all.
@@ -49,7 +49,7 @@ pub struct Slideshow<A: ApiClient, R> {
     locale: Locale,
     format: String,
     /// [None] unless the web app is running, as it is the only thing that changes the album
-    refresh: Option<Refresh>,
+    album_changes: Option<AlbumChanges>,
     /// Keeps the "album is empty" warning to one line per spell of emptiness rather than one per
     /// second for as long as it lasts
     waiting_for_a_photo: bool,
@@ -68,7 +68,7 @@ impl<A: ApiClient, R: Random> Slideshow<A, R> {
             source_size: SourceSize::L,
             locale,
             format: format.unwrap_or("%x").to_string(),
-            refresh: None,
+            album_changes: None,
             waiting_for_a_photo: false,
             diagnostics: None,
         }
@@ -89,8 +89,8 @@ impl<A: ApiClient, R: Random> Slideshow<A, R> {
         self
     }
 
-    pub fn with_refresh(mut self, refresh: Option<Refresh>) -> Self {
-        self.refresh = refresh;
+    pub fn with_album_changes(mut self, album_changes: Option<AlbumChanges>) -> Self {
+        self.album_changes = album_changes;
         self
     }
 
@@ -115,7 +115,11 @@ impl<A: ApiClient, R: Random> Slideshow<A, R> {
         /* Loop here prevents display of error screen when the photo has simply been removed from
          * the album since we fetched its metadata. */
         loop {
-            if self.refresh.as_ref().is_some_and(Refresh::take) {
+            if self
+                .album_changes
+                .as_ref()
+                .is_some_and(AlbumChanges::take_rebuild)
+            {
                 /* What is left of the sequence predates the change, so it is dropped and rebuilt
                  * from the listing the mirror has just made for it. This restarts the round, which
                  * is the point: the photo somebody just uploaded should show up now rather than in
@@ -180,7 +184,7 @@ impl<A: ApiClient, R: Random> Slideshow<A, R> {
     /// An empty album is only something to sit out while the web app is running: it is the only
     /// way a photo can arrive, so without it waiting would be waiting forever.
     fn can_wait_for_a_photo(&self, error: &anyhow::Error) -> bool {
-        self.refresh.is_some() && error.is::<AlbumEmpty>()
+        self.album_changes.is_some() && error.is::<AlbumEmpty>()
     }
 
     fn initialize(&mut self) -> Result<()> {
@@ -868,12 +872,12 @@ mod tests {
             .expect_retrieve()
             .with(eq("/Photos/uploaded.jpg"))
             .return_once(|_| Ok(Bytes::from_static(&[42])));
-        let refresh = Refresh::default();
-        let mut slideshow =
-            new_ftp_slideshow(transport, FakeRandom::default()).with_refresh(Some(refresh.clone()));
+        let album_changes = AlbumChanges::default();
+        let mut slideshow = new_ftp_slideshow(transport, FakeRandom::default())
+            .with_album_changes(Some(album_changes.clone()));
         slideshow.photo_display_sequence = vec![new_ftp_photo("stale.jpg")];
 
-        refresh.mirrored();
+        album_changes.mirrored();
         let result = slideshow.get_next_photo();
 
         assert_eq!(
@@ -897,11 +901,11 @@ mod tests {
         transport
             .expect_retrieve()
             .returning(|_| Ok(Bytes::from_static(&[42])));
-        let refresh = Refresh::default();
-        let mut slideshow =
-            new_ftp_slideshow(transport, FakeRandom::default()).with_refresh(Some(refresh.clone()));
+        let album_changes = AlbumChanges::default();
+        let mut slideshow = new_ftp_slideshow(transport, FakeRandom::default())
+            .with_album_changes(Some(album_changes.clone()));
 
-        refresh.mirrored();
+        album_changes.mirrored();
         slideshow.get_next_photo().unwrap();
         slideshow.get_next_photo().unwrap();
     }
@@ -925,7 +929,7 @@ mod tests {
             .expect_retrieve()
             .return_once(|_| Ok(Bytes::from_static(&[42])));
         let mut slideshow = new_ftp_slideshow(transport, FakeRandom::default())
-            .with_refresh(Some(Refresh::default()));
+            .with_album_changes(Some(AlbumChanges::default()));
 
         let result = slideshow.get_next_photo();
 

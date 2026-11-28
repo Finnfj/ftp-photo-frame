@@ -16,7 +16,7 @@ use std::{io::Read, net::SocketAddr, sync::Arc, time::Duration};
 use anyhow::{Result, anyhow};
 use tiny_http::{Header, Request, Response, Server};
 
-pub use crate::refresh::Refresh;
+pub use crate::album_changes::AlbumChanges;
 
 use crate::diagnostics::{Diagnostics, WEB};
 
@@ -47,7 +47,7 @@ pub struct FtpAlbum {
     pub session: FtpSession,
     pub timeout: Duration,
     /// Tells the mirror and the slideshow about a change made through the web app
-    pub refresh: Refresh,
+    pub album_changes: AlbumChanges,
     /// The album as mirrored on the card, which previews are made from
     pub mirror: Option<crate::mirror::Album>,
 }
@@ -72,7 +72,7 @@ pub fn state(
             Some(FtpFiles::new(
                 album.session,
                 SuppaFtpTransport::new(album.timeout),
-                album.refresh,
+                album.album_changes,
             )),
             album.mirror,
         ),
@@ -231,13 +231,13 @@ mod tests {
 
     /// Starts a server on a port the operating system picks, so that the test cannot collide with
     /// anything else running on the machine
-    fn start(transport: MockFtpTransport) -> (SocketAddr, Refresh) {
+    fn start(transport: MockFtpTransport) -> (SocketAddr, AlbumChanges) {
         let server = Server::http("127.0.0.1:0").expect("binding to an ephemeral port");
         let address = server
             .server_addr()
             .to_ip()
             .expect("the server was asked for an IP address");
-        let refresh = Refresh::default();
+        let album_changes = AlbumChanges::default();
         let state = AppState {
             config: WebConfig {
                 user: USER.to_string(),
@@ -245,7 +245,11 @@ mod tests {
                 bind: address,
                 screen: (1920, 1080),
             },
-            files: Some(FtpFiles::new(fake_session(), transport, refresh.clone())),
+            files: Some(FtpFiles::new(
+                fake_session(),
+                transport,
+                album_changes.clone(),
+            )),
             thumbnails: Thumbnails::new(1024 * 1024),
             diagnostics: Arc::new(Diagnostics::new()),
             /* These tests exercise the server against a fake FTP transport, so there is
@@ -254,7 +258,7 @@ mod tests {
             frame: fake_frame(),
         };
         std::thread::spawn(move || serve(server, state));
-        (address, refresh)
+        (address, album_changes)
     }
 
     /// A frame whose slideshow loop is not running, which these tests do not need: the route
@@ -339,7 +343,11 @@ mod tests {
                 bind: "127.0.0.1:8099".parse().unwrap(),
                 screen: (1920, 1080),
             },
-            files: Some(FtpFiles::new(fake_session(), transport, Refresh::default())),
+            files: Some(FtpFiles::new(
+                fake_session(),
+                transport,
+                AlbumChanges::default(),
+            )),
             thumbnails: Thumbnails::new(1024 * 1024),
             diagnostics: Arc::new(Diagnostics::new()),
             /* These tests exercise the server against a fake FTP transport, so there is
@@ -377,7 +385,7 @@ mod tests {
             Ok(buffer.len() as u64)
         });
         transport.expect_rename().returning(|_, _| Ok(()));
-        let (address, refresh) = start(transport);
+        let (address, album_changes) = start(transport);
         let body = b"photo bytes";
 
         let (head, answer) = send(
@@ -398,7 +406,7 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 201"), "was {head}");
         assert!(answer.contains("IMG_1234.jpg"), "was {answer}");
         assert!(
-            refresh.take_listing(Duration::ZERO),
+            album_changes.take_pass(Duration::ZERO),
             "an upload has to reach the mirror"
         );
     }

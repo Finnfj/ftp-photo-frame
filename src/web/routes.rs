@@ -855,7 +855,7 @@ mod tests {
             Command, Commands, Control, CurrentPhoto, DisplayMode, FrameState, Setting, Settings,
         },
         ftp::{Credentials, DirEntry, FtpAddress, FtpSession, MockFtpTransport},
-        web::Refresh,
+        web::AlbumChanges,
     };
 
     const USER: &str = "frame";
@@ -918,7 +918,7 @@ mod tests {
                     root: "/Photos".to_string(),
                 },
                 transport,
-                Refresh::default(),
+                AlbumChanges::default(),
             )),
             thumbnails: Thumbnails::new(1024 * 1024),
             diagnostics: Arc::new(Diagnostics::new()),

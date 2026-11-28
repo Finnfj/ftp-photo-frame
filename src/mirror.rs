@@ -30,11 +30,11 @@ use mock_instant::thread_local::{Instant, MockClock};
 use std::time::Instant;
 
 use crate::{
+    album_changes::AlbumChanges,
     api_client::{ApiClient, LoginError, PhotoFacts, PhotoNotFound, SortBy},
     cli::SourceSize,
     diagnostics::{Diagnostics, MirrorReport},
     metadata::{Location, Metadata},
-    refresh::Refresh,
 };
 
 /// Characters that cannot be part of a file name, or that would make the escaping ambiguous. The
@@ -381,7 +381,7 @@ pub struct Mirror<A: ApiClient> {
     diagnostics: Option<std::sync::Arc<Diagnostics>>,
     /// Changes made through the web app, which are listed ahead of the schedule. [None] when the
     /// web app is not running, as nothing else changes the album from this side.
-    refresh: Option<Refresh>,
+    album_changes: Option<AlbumChanges>,
     state: Mutex<State<A::Photo>>,
 }
 
@@ -435,7 +435,7 @@ impl<A: ApiClient> Mirror<A> {
             cap,
             clock: trusted_now,
             diagnostics: None,
-            refresh: None,
+            album_changes: None,
             state: Mutex::new(State {
                 index,
                 listing: Vec::new(),
@@ -464,9 +464,9 @@ impl<A: ApiClient> Mirror<A> {
     }
 
     /// Lists the album as soon as the web app has changed it, and tells the slideshow once the
-    /// change is mirrored. See [Refresh].
-    pub fn with_refresh(mut self, refresh: Option<Refresh>) -> Self {
-        self.refresh = refresh;
+    /// change is mirrored. See [AlbumChanges].
+    pub fn with_album_changes(mut self, album_changes: Option<AlbumChanges>) -> Self {
+        self.album_changes = album_changes;
         self
     }
 
@@ -593,9 +593,9 @@ impl<A: ApiClient> Mirror<A> {
     /// or not the listing then succeeds, so a server that does fail it is left alone as usual
     /// rather than asked again on every call.
     fn change_wants_listing(&self) -> bool {
-        self.refresh
+        self.album_changes
             .as_ref()
-            .is_some_and(|refresh| refresh.take_listing(self.policy.quiet_after_change))
+            .is_some_and(|album_changes| album_changes.take_pass(self.policy.quiet_after_change))
     }
 
     fn listing_is_due(&self) -> bool {
@@ -790,7 +790,7 @@ impl<A: ApiClient> Mirror<A> {
     /// Nor is the slideshow kept waiting on a server that has stopped answering mid-pass, or on a
     /// card that is full: what did arrive is worth showing now.
     fn announce_a_mirrored_change(&self) {
-        let Some(refresh) = &self.refresh else {
+        let Some(album_changes) = &self.album_changes else {
             return;
         };
         let stuck = {
@@ -802,7 +802,7 @@ impl<A: ApiClient> Mirror<A> {
         };
         if stuck || self.next_to_fetch().is_none() {
             self.lock().change_to_announce = false;
-            refresh.mirrored();
+            album_changes.mirrored();
         }
     }
 
@@ -1562,10 +1562,10 @@ mod tests {
     fn open_with_web_app(
         inner: FakeApiClient,
         directory: &Path,
-    ) -> (Mirror<FakeApiClient>, Refresh) {
-        let refresh = Refresh::default();
-        let mirror = open(inner, directory).with_refresh(Some(refresh.clone()));
-        (mirror, refresh)
+    ) -> (Mirror<FakeApiClient>, AlbumChanges) {
+        let album_changes = AlbumChanges::default();
+        let mirror = open(inner, directory).with_album_changes(Some(album_changes.clone()));
+        (mirror, album_changes)
     }
 
     /// Lets the web app's spell of changes end, so that the mirror is free to list them
@@ -1578,12 +1578,12 @@ mod tests {
     #[test]
     fn a_photo_uploaded_through_the_web_app_is_mirrored_ahead_of_the_schedule() {
         let directory = temporary_directory("uploaded");
-        let (mirror, refresh) =
+        let (mirror, album_changes) =
             open_with_web_app(FakeApiClient::with_album(&["a.jpg"]), &directory);
         mirror_everything(&mirror);
 
         mirror.inner.set_album(&["a.jpg", "uploaded.jpg"]);
-        refresh.change().made();
+        album_changes.change().made();
         let_the_web_app_settle();
         let photos = mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
 
@@ -1596,7 +1596,7 @@ mod tests {
     #[test]
     fn a_burst_of_uploads_is_listed_once() {
         let directory = temporary_directory("burst");
-        let (mirror, refresh) =
+        let (mirror, album_changes) =
             open_with_web_app(FakeApiClient::with_album(&["a.jpg"]), &directory);
         mirror_everything(&mirror);
         let before = mirror.inner.listings();
@@ -1604,7 +1604,7 @@ mod tests {
         let quiet = Policy::default().quiet_after_change;
         let batch = ["one.jpg", "two.jpg", "three.jpg"];
         for uploaded in 1..=batch.len() {
-            let upload = refresh.change();
+            let upload = album_changes.change();
             MockClock::advance(quiet / 2);
             mirror
                 .inner
@@ -1639,7 +1639,7 @@ mod tests {
     #[test]
     fn the_slideshow_hears_of_an_upload_only_once_it_is_mirrored() {
         let directory = temporary_directory("announced");
-        let refresh = Refresh::default();
+        let album_changes = AlbumChanges::default();
         let policy = Policy {
             /* Idle work then lists and has no time left to download anything in */
             idle_slice: Duration::ZERO,
@@ -1648,21 +1648,24 @@ mod tests {
         let mirror = Mirror::open(FakeApiClient::with_album(&["a.jpg"]), &directory, policy)
             .unwrap()
             .with_clock(a_known_monday)
-            .with_refresh(Some(refresh.clone()));
+            .with_album_changes(Some(album_changes.clone()));
         mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
 
         mirror.inner.set_album(&["a.jpg", "uploaded.jpg"]);
-        refresh.change().made();
+        album_changes.change().made();
         let_the_web_app_settle();
         mirror.work_while_idle();
-        let told_while_downloading = refresh.take();
+        let told_while_downloading = album_changes.take_rebuild();
         mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
 
         assert!(
             !told_while_downloading,
             "the upload is listed but not here yet"
         );
-        assert!(refresh.take(), "and once it is here, the slideshow is told");
+        assert!(
+            album_changes.take_rebuild(),
+            "and once it is here, the slideshow is told"
+        );
         let _ = fs::remove_dir_all(&directory);
     }
 
@@ -1673,18 +1676,21 @@ mod tests {
     #[test]
     fn a_photo_deleted_through_the_web_app_stops_being_shown_after_the_listing() {
         let directory = temporary_directory("deleted");
-        let (mirror, refresh) = open_with_web_app(
+        let (mirror, album_changes) = open_with_web_app(
             FakeApiClient::with_album(&["a.jpg", "b.jpg", "c.jpg", "deleted.jpg"]),
             &directory,
         );
         mirror_everything(&mirror);
 
         mirror.inner.set_album(&["a.jpg", "b.jpg", "c.jpg"]);
-        refresh.change().made();
+        album_changes.change().made();
         let_the_web_app_settle();
         while mirror.work_while_idle() {}
 
-        assert!(refresh.take(), "the slideshow has to rebuild its sequence");
+        assert!(
+            album_changes.take_rebuild(),
+            "the slideshow has to rebuild its sequence"
+        );
         assert_eq!(
             keys(&mirror.get_photo_metadata(SortBy::TakenTime).unwrap()),
             vec!["a.jpg", "b.jpg", "c.jpg"],
@@ -1702,7 +1708,7 @@ mod tests {
     #[test]
     fn a_photo_uploaded_through_the_web_app_joins_the_current_round() {
         let directory = temporary_directory("joins-round");
-        let (mirror, refresh) = open_with_web_app(
+        let (mirror, album_changes) = open_with_web_app(
             FakeApiClient::with_album(&["a.jpg", "b.jpg", "c.jpg"]),
             &directory,
         );
@@ -1717,11 +1723,11 @@ mod tests {
             chrono::Locale::POSIX,
             None,
         )
-        .with_refresh(Some(refresh.clone()));
+        .with_album_changes(Some(album_changes.clone()));
         assert_eq!(slideshow.get_next_photo().unwrap().key, "a.jpg");
 
         /* Uploaded through the web app while a.jpg is on screen */
-        refresh.change().made();
+        album_changes.change().made();
         let_the_web_app_settle();
         while slideshow.work_while_idle() {}
         let mut shown = || slideshow.get_next_photo().unwrap().key;

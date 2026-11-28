@@ -17,7 +17,7 @@ use mock_instant::thread_local::Instant;
 use std::time::Instant;
 
 #[derive(Clone, Debug, Default)]
-pub struct Refresh(Arc<Mutex<Changes>>);
+pub struct AlbumChanges(Arc<Mutex<Changes>>);
 
 #[derive(Debug, Default)]
 struct Changes {
@@ -31,7 +31,7 @@ struct Changes {
     mirrored: bool,
 }
 
-impl Refresh {
+impl AlbumChanges {
     fn lock(&self) -> MutexGuard<'_, Changes> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -46,18 +46,18 @@ impl Refresh {
         changes.under_way += 1;
         changes.last_activity = Some(Instant::now());
         Change {
-            refresh: self.clone(),
+            album_changes: self.clone(),
             made: false,
         }
     }
 
-    /// Whether the mirror should list the album now, ahead of its schedule. True at most once per
+    /// Whether the mirror should start a pass now, ahead of its schedule. True at most once per
     /// spell of changes.
     ///
     /// A spell is over once nothing has been under way for `quiet`. The web page uploads a batch
     /// one photo after another, so without waiting for the spell to end every photo of the batch
     /// would cost a listing of the whole album.
-    pub fn take_listing(&self, quiet: Duration) -> bool {
+    pub fn take_pass(&self, quiet: Duration) -> bool {
         let mut changes = self.lock();
         let settled = changes.under_way == 0
             && changes
@@ -78,17 +78,17 @@ impl Refresh {
     }
 
     /// Whether the slideshow should rebuild its display sequence. True at most once per
-    /// [Refresh::mirrored], so that one change rebuilds the sequence once.
-    pub fn take(&self) -> bool {
+    /// [AlbumChanges::mirrored], so that one change rebuilds the sequence once.
+    pub fn take_rebuild(&self) -> bool {
         std::mem::take(&mut self.lock().mirrored)
     }
 }
 
-/// A change to the album that is under way. See [Refresh::change].
+/// A change to the album that is under way. See [AlbumChanges::change].
 #[cfg(any(feature = "web", test))]
 #[must_use = "a change that is dropped straight away is not under way while it is being made"]
 pub struct Change {
-    refresh: Refresh,
+    album_changes: AlbumChanges,
     made: bool,
 }
 
@@ -103,7 +103,7 @@ impl Change {
 #[cfg(any(feature = "web", test))]
 impl Drop for Change {
     fn drop(&mut self) {
-        let mut changes = self.refresh.lock();
+        let mut changes = self.album_changes.lock();
         changes.under_way = changes.under_way.saturating_sub(1);
         changes.last_activity = Some(Instant::now());
         changes.unlisted |= self.made;

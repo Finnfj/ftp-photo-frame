@@ -36,6 +36,12 @@ One listing of the album and the downloads it calls for, bringing the mirror in 
 server. About fetching photos, where a round is about showing them.
 _Avoid_: Refresh, cycle, round
 
+**Album change**:
+A change made to the album through the web app: an upload, a deletion, an edit, a folder made or
+removed. It wants a pass ahead of the schedule, and once that pass has fetched it, a display
+sequence rebuilt from the new listing.
+_Avoid_: Refresh, update, sync
+
 **Quarantine**:
 What a photo is in once it has failed to arrive whole in three passes running: left alone for a
 day, unless the server reports that it changed. It keeps one broken file from costing bandwidth

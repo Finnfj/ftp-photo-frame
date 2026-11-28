@@ -25,6 +25,7 @@ use anyhow::{Result, anyhow, bail};
 use chrono::Locale;
 
 use crate::{
+    album_changes::AlbumChanges,
     api_client::{
         ApiClient, ftp_client::FtpApiClient, immich_client::ImmichApiClient,
         syno_client::SynoApiClient,
@@ -38,7 +39,6 @@ use crate::{
     img::{DynamicImage, Framed},
     metadata::FromEnv,
     rand::Random,
-    refresh::Refresh,
     sdl::{Sdl, TextureIndex},
     slideshow::Slideshow,
     standby::{DisplayState, Standby, StandbySwitch},
@@ -56,6 +56,7 @@ pub mod logging;
 pub mod sdl;
 pub mod standby;
 
+mod album_changes;
 mod api_client;
 mod api_crates;
 mod asset;
@@ -66,7 +67,6 @@ pub mod mirror;
 #[cfg(feature = "mqtt")]
 mod mqtt;
 mod rand;
-mod refresh;
 mod slideshow;
 mod transition;
 mod update;
@@ -260,7 +260,7 @@ where
                 &cli.share_link,
             )?
             .with_password(&cli.password);
-            let refresh = start_web_app(
+            let album_changes = start_web_app(
                 cli,
                 screen_size,
                 Some(FtpAlbum {
@@ -281,7 +281,7 @@ where
                     &diagnostics,
                     screen_size,
                     &mirror_directory,
-                    refresh.clone(),
+                    album_changes.clone(),
                 )?,
                 sdl,
                 random,
@@ -291,7 +291,7 @@ where
                 standby,
                 frame_state,
                 commands,
-                refresh,
+                album_changes,
                 diagnostics,
             )
         }
@@ -320,7 +320,7 @@ fn start_web_app(
     album: Option<FtpAlbum<'_>>,
     control: Control,
     diagnostics: Arc<Diagnostics>,
-) -> Result<Option<Refresh>> {
+) -> Result<Option<AlbumChanges>> {
     let Some(password) = &cli.web_password else {
         return Ok(None);
     };
@@ -334,10 +334,10 @@ fn start_web_app(
     let album = album.map(|album| web::FtpAlbum {
         session: album.client.session(),
         timeout: Duration::from_secs(cli.timeout_seconds.into()),
-        refresh: Refresh::default(),
+        album_changes: AlbumChanges::default(),
         mirror: Some(album.mirror),
     });
-    let refresh = album.as_ref().map(|album| album.refresh.clone());
+    let album_changes = album.as_ref().map(|album| album.album_changes.clone());
     let state = web::state(
         config,
         album,
@@ -348,7 +348,7 @@ fn start_web_app(
     thread::Builder::new()
         .name("web".to_string())
         .spawn(move || web::serve(server, state))?;
-    Ok(refresh)
+    Ok(album_changes)
 }
 
 /// Where rendered previews are kept between runs, or [None] when there is nowhere to put them.
@@ -404,7 +404,7 @@ fn mirrored<A: api_client::ApiClient>(
     diagnostics: &Arc<Diagnostics>,
     screen_size: (u32, u32),
     directory: &std::path::Path,
-    refresh: Option<Refresh>,
+    album_changes: Option<AlbumChanges>,
 ) -> Result<mirror::Mirror<A>> {
     let policy = mirror::Policy {
         sync_interval: Duration::from_secs(u64::from(cli.sync_interval_minutes) * 60),
@@ -413,7 +413,7 @@ fn mirrored<A: api_client::ApiClient>(
     Ok(mirror::Mirror::open(api_client, directory, policy)?
         .with_diagnostics(Some(Arc::clone(diagnostics)))
         .with_renderer(Some(mirror::Renderer::for_screen(screen_size)))
-        .with_refresh(refresh))
+        .with_album_changes(album_changes))
 }
 
 /// Starts publishing the frame to Home Assistant. [None] when no `--mqtt-broker` was given.
@@ -501,7 +501,7 @@ fn start_web_app(
     _: Option<FtpAlbum<'_>>,
     _: Control,
     _: Arc<Diagnostics>,
-) -> Result<Option<Refresh>> {
+) -> Result<Option<AlbumChanges>> {
     if cli.web_password.is_some() {
         bail!(
             "--web-password requires a build with web app support. Reinstall with \
@@ -528,7 +528,7 @@ fn slideshow_loop<A, R>(
     mut standby: StandbySwitch,
     frame_state: Arc<FrameState>,
     commands: Receiver<Command>,
-    refresh: Option<Refresh>,
+    album_changes: Option<AlbumChanges>,
     diagnostics: Arc<Diagnostics>,
 ) -> Result<()>
 where
@@ -550,7 +550,7 @@ where
             thread_scope,
             photo_sender,
             env,
-            refresh,
+            album_changes,
             Arc::clone(&diagnostics),
         )?;
 
@@ -699,7 +699,7 @@ fn photo_fetcher_thread<'a, A, R>(
     thread_scope: &'a Scope<'a, '_>,
     photo_sender: SyncSender<Result<DynamicImagePhoto>>,
     env: &impl Env,
-    refresh: Option<Refresh>,
+    album_changes: Option<AlbumChanges>,
     diagnostics: Arc<Diagnostics>,
 ) -> Result<ScopedJoinHandle<'a, ()>>
 where
@@ -718,7 +718,7 @@ where
     .with_ordering(cli.order)
     .with_random_start(cli.random_start)
     .with_source_size(cli.source_size)
-    .with_refresh(refresh)
+    .with_album_changes(album_changes)
     .with_diagnostics(Some(Arc::clone(&diagnostics)));
     Ok(thread::Builder::new()
         .name("photo-fetcher".to_string())
