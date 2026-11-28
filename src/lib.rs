@@ -264,7 +264,9 @@ where
                 cli,
                 screen_size,
                 Some(FtpAlbum {
-                    client: &api_client,
+                    session: api_client.session(),
+                    timeout: Duration::from_secs(cli.timeout_seconds.into()),
+                    changes: AlbumChanges::default(),
                     mirror: mirror::Album::in_directory(&mirror_directory),
                 }),
                 control,
@@ -299,25 +301,28 @@ where
     }
 }
 
-/// An FTP album as the web app is handed it
+/// An FTP album, which the web app can change as well as show
 /* Read only by the web app, which a build without it does not have */
 #[cfg_attr(not(feature = "web"), allow(dead_code))]
-struct FtpAlbum<'a> {
-    /// The slideshow's client, which the web app takes the parameters of its own session from: an
-    /// FTP session is stateful, and this client is about to be moved into the photo fetching thread
-    client: &'a FtpApiClient<SuppaFtpTransport>,
+struct FtpAlbum {
+    /// The web app's own session: an FTP session is stateful, and the slideshow's client is about
+    /// to be moved into the photo fetching thread
+    session: ftp::FtpSession,
+    timeout: Duration,
+    /// Tells the mirror and the slideshow about a change made through the web app
+    changes: AlbumChanges,
     /// The album as mirrored on the card, which the gallery makes its previews from
     mirror: mirror::Album,
 }
 
-/// Starts serving the web app. For an FTP `album`, hands back the handle the mirror and the
-/// slideshow watch for changes made through it. [None] when no `--web-password` was given, which is
-/// what switches the web app off, and for any other album.
+/// Starts serving the web app. For an FTP `album`, hands back its changes, which the mirror and
+/// the slideshow watch. [None] when no `--web-password` was given, which is what switches the web
+/// app off, and for any other album.
 #[cfg(feature = "web")]
 fn start_web_app(
     cli: &Cli,
     screen_size: (u32, u32),
-    album: Option<FtpAlbum<'_>>,
+    album: Option<FtpAlbum>,
     control: Control,
     diagnostics: Arc<Diagnostics>,
 ) -> Result<Option<AlbumChanges>> {
@@ -331,13 +336,7 @@ fn start_web_app(
         bind: cli.web_bind,
         screen: filling(screen_size, cli.rotation),
     };
-    let album = album.map(|album| web::FtpAlbum {
-        session: album.client.session(),
-        timeout: Duration::from_secs(cli.timeout_seconds.into()),
-        album_changes: AlbumChanges::default(),
-        mirror: Some(album.mirror),
-    });
-    let album_changes = album.as_ref().map(|album| album.album_changes.clone());
+    let album_changes = album.as_ref().map(|album| album.changes.clone());
     let state = web::state(
         config,
         album,
@@ -498,7 +497,7 @@ fn filling((width, height): (u32, u32), rotation: cli::Rotation) -> (u32, u32) {
 fn start_web_app(
     cli: &Cli,
     _: (u32, u32),
-    _: Option<FtpAlbum<'_>>,
+    _: Option<FtpAlbum>,
     _: Control,
     _: Arc<Diagnostics>,
 ) -> Result<Option<AlbumChanges>> {

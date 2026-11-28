@@ -11,18 +11,17 @@ pub mod files;
 pub mod routes;
 pub mod thumbnails;
 
-use std::{io::Read, net::SocketAddr, sync::Arc, time::Duration};
+use std::{io::Read, net::SocketAddr, sync::Arc};
 
 use anyhow::{Result, anyhow};
 use tiny_http::{Header, Request, Response, Server};
 
-pub use crate::album_changes::AlbumChanges;
-
 use crate::diagnostics::{Diagnostics, WEB};
 
 use crate::{
+    FtpAlbum,
     frame_state::Control,
-    ftp::{FtpSession, FtpTransport, SuppaFtpTransport},
+    ftp::{FtpTransport, SuppaFtpTransport},
     web::{
         files::FtpFiles,
         routes::{AppState, Method, WebConfig},
@@ -40,17 +39,6 @@ const THUMBNAIL_CACHE_BYTES: usize = 32 * 1024 * 1024;
 /// What the previews kept on disk may take up. A preview is tens of kilobytes, so this is room
 /// for thousands of them, and the oldest go when it is reached.
 const THUMBNAIL_DISK_BYTES: u64 = 64 * 1024 * 1024;
-
-/// An FTP album, which the web app can change as well as show
-pub struct FtpAlbum {
-    /// The web app's own session: an FTP session is stateful, and the slideshow's is busy
-    pub session: FtpSession,
-    pub timeout: Duration,
-    /// Tells the mirror and the slideshow about a change made through the web app
-    pub album_changes: AlbumChanges,
-    /// The album as mirrored on the card, which previews are made from
-    pub mirror: Option<crate::mirror::Album>,
-}
 
 /// Everything the serving thread needs, built before it is spawned so that nothing borrows the
 /// command line. `album` is [None] for a Synology or Immich album, of which the web app shows only
@@ -72,9 +60,9 @@ pub fn state(
             Some(FtpFiles::new(
                 album.session,
                 SuppaFtpTransport::new(album.timeout),
-                album.album_changes,
+                album.changes,
             )),
-            album.mirror,
+            Some(album.mirror),
         ),
         None => (None, None),
     };
@@ -219,10 +207,12 @@ mod tests {
 
     use std::io::Write;
     use std::net::TcpStream;
+    use std::time::Duration;
 
     use crate::{
+        album_changes::AlbumChanges,
         frame_state::{Commands, FrameState, Settings},
-        ftp::{Credentials, DirEntry, FtpAddress, MockFtpTransport},
+        ftp::{Credentials, DirEntry, FtpAddress, FtpSession, MockFtpTransport},
         web::routes::CUSTOM_HEADER,
     };
 

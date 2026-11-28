@@ -136,7 +136,6 @@ impl<T: FtpTransport> FtpApiClient<T> {
     /// The parameters of this client's session, so that the web app can open a second, independent
     /// one. An FTP session is stateful and this one is moved into the photo fetching thread, so
     /// sharing it is not an option.
-    #[cfg(feature = "web")]
     pub fn session(&self) -> crate::ftp::FtpSession {
         crate::ftp::FtpSession {
             address: self.address.clone(),

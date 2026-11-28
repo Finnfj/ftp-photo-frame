@@ -851,11 +851,11 @@ mod tests {
     use mockall::predicate::eq;
 
     use crate::{
+        album_changes::AlbumChanges,
         frame_state::{
             Command, Commands, Control, CurrentPhoto, DisplayMode, FrameState, Setting, Settings,
         },
         ftp::{Credentials, DirEntry, FtpAddress, FtpSession, MockFtpTransport},
-        web::AlbumChanges,
     };
 
     const USER: &str = "frame";
