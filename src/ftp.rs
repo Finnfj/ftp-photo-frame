@@ -151,6 +151,27 @@ pub struct DirEntry {
     pub size: Option<u64>,
 }
 
+/// One place to build an entry in tests, so that a new field is one edit here rather than one per
+/// test. A test that cares about a field sets it with struct-update syntax.
+#[cfg(test)]
+impl DirEntry {
+    pub fn file(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            kind: EntryKind::File,
+            modified: None,
+            size: None,
+        }
+    }
+
+    pub fn directory(name: &str) -> Self {
+        Self {
+            kind: EntryKind::Directory,
+            ..Self::file(name)
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EntryKind {
     File,

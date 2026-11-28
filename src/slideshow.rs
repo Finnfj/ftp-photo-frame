@@ -291,7 +291,7 @@ mod tests {
             ftp_client::{FtpApiClient, FtpPhoto},
             syno_client::SynoApiClient,
         },
-        ftp::{DirEntry, EntryKind, InvalidFtpResponse, MockFtpTransport},
+        ftp::{DirEntry, InvalidFtpResponse, MockFtpTransport},
         http::{CookieStore, HttpClient, Jar, MockHttpResponse, StatusCode, Url},
         test_helpers::rand::FakeRandom,
         test_helpers::{self, MockHttpClient},
@@ -889,14 +889,9 @@ mod tests {
         let mut transport = MockFtpTransport::new();
         transport.expect_is_connected().return_const(true);
         transport.expect_size().returning(|_| Ok(None));
-        transport.expect_list_dir().return_once(|_| {
-            Ok(vec![DirEntry {
-                name: "uploaded.jpg".to_string(),
-                kind: EntryKind::File,
-                modified: None,
-                size: None,
-            }])
-        });
+        transport
+            .expect_list_dir()
+            .return_once(|_| Ok(vec![DirEntry::file("uploaded.jpg")]));
         transport
             .expect_retrieve()
             .with(eq("/Photos/uploaded.jpg"))
@@ -926,22 +921,7 @@ mod tests {
             /* A second listing would mean the request was not cleared, and the slideshow would
              * restart its round for every single photo */
             .times(1)
-            .return_once(|_| {
-                Ok(vec![
-                    DirEntry {
-                        name: "a.jpg".to_string(),
-                        kind: EntryKind::File,
-                        modified: None,
-                        size: None,
-                    },
-                    DirEntry {
-                        name: "b.jpg".to_string(),
-                        kind: EntryKind::File,
-                        modified: None,
-                        size: None,
-                    },
-                ])
-            });
+            .return_once(|_| Ok(vec![DirEntry::file("a.jpg"), DirEntry::file("b.jpg")]));
         transport
             .expect_retrieve()
             .returning(|_| Ok(Bytes::from_static(&[42])));
@@ -965,14 +945,10 @@ mod tests {
             .expect_list_dir()
             .times(1)
             .return_once(|_| Ok(vec![]));
-        transport.expect_list_dir().times(1).return_once(|_| {
-            Ok(vec![DirEntry {
-                name: "late.jpg".to_string(),
-                kind: EntryKind::File,
-                modified: None,
-                size: None,
-            }])
-        });
+        transport
+            .expect_list_dir()
+            .times(1)
+            .return_once(|_| Ok(vec![DirEntry::file("late.jpg")]));
         transport
             .expect_retrieve()
             .return_once(|_| Ok(Bytes::from_static(&[42])));

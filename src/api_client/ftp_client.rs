@@ -578,14 +578,14 @@ mod tests {
             .return_once(|_| {
                 Ok(vec![
                     new_file("a.jpg", None),
-                    new_directory("summer"),
+                    DirEntry::directory("summer"),
                     new_file("notes.txt", None),
                 ])
             });
         transport
             .expect_list_dir()
             .with(eq("/Photos/summer"))
-            .return_once(|_| Ok(vec![new_file("b.jpeg", None), new_directory("beach")]));
+            .return_once(|_| Ok(vec![new_file("b.jpeg", None), DirEntry::directory("beach")]));
         transport
             .expect_list_dir()
             .with(eq("/Photos/summer/beach"))
@@ -637,11 +637,11 @@ mod tests {
             .times(1)
             .return_once(|_| {
                 Ok(vec![
-                    new_directory("@eaDir"),
-                    new_directory(".cache"),
+                    DirEntry::directory("@eaDir"),
+                    DirEntry::directory(".cache"),
                     /* MLSD reports these for the listed directory itself */
-                    new_directory("."),
-                    new_directory(".."),
+                    DirEntry::directory("."),
+                    DirEntry::directory(".."),
                     new_file(".hidden.jpg", None),
                     new_file("visible.jpg", None),
                 ])
@@ -664,10 +664,8 @@ mod tests {
             .return_once(|_| {
                 Ok(vec![
                     DirEntry {
-                        name: "loop".to_string(),
                         kind: EntryKind::Symlink,
-                        modified: None,
-                        size: None,
+                        ..DirEntry::file("loop")
                     },
                     new_file("a.jpg", None),
                 ])
@@ -688,7 +686,7 @@ mod tests {
         transport.expect_list_dir().returning(|path| {
             Ok(vec![
                 new_file("a.jpg", None),
-                new_directory(&format!("d{}", path.len())),
+                DirEntry::directory(&format!("d{}", path.len())),
             ])
         });
         let client = new_client(transport, SHARE_LINK);
@@ -709,7 +707,7 @@ mod tests {
         transport
             .expect_list_dir()
             .with(eq("/Photos"))
-            .return_once(|_| Ok(vec![new_directory("gone"), new_file("a.jpg", None)]));
+            .return_once(|_| Ok(vec![DirEntry::directory("gone"), new_file("a.jpg", None)]));
         transport
             .expect_list_dir()
             .with(eq("/Photos/gone"))
@@ -779,7 +777,7 @@ mod tests {
         transport
             .expect_list_dir()
             .with(eq("/Photos"))
-            .return_once(|_| Ok(vec![new_file("b.jpg", Some(1)), new_directory("a")]));
+            .return_once(|_| Ok(vec![new_file("b.jpg", Some(1)), DirEntry::directory("a")]));
         transport
             .expect_list_dir()
             .with(eq("/Photos/a"))
@@ -1215,19 +1213,8 @@ mod tests {
 
     fn new_file(name: &str, modified: Option<u32>) -> DirEntry {
         DirEntry {
-            name: name.to_string(),
-            kind: EntryKind::File,
             modified: modified.map(timestamp),
-            size: None,
-        }
-    }
-
-    fn new_directory(name: &str) -> DirEntry {
-        DirEntry {
-            name: name.to_string(),
-            kind: EntryKind::Directory,
-            modified: None,
-            size: None,
+            ..DirEntry::file(name)
         }
     }
 

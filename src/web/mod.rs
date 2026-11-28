@@ -197,7 +197,7 @@ mod tests {
     use std::net::TcpStream;
 
     use crate::{
-        ftp::{Credentials, DirEntry, EntryKind, FtpAddress, MockFtpTransport},
+        ftp::{Credentials, DirEntry, FtpAddress, MockFtpTransport},
         web::routes::CUSTOM_HEADER,
     };
 
@@ -272,18 +272,8 @@ mod tests {
         let mut transport = MockFtpTransport::new();
         transport.expect_is_connected().return_const(true);
         transport.expect_list_dir().returning(|path| {
-            let directory = |name: &str| DirEntry {
-                name: name.to_string(),
-                kind: EntryKind::Directory,
-                modified: None,
-                size: None,
-            };
-            let photo = |name: &str| DirEntry {
-                name: name.to_string(),
-                kind: EntryKind::File,
-                modified: None,
-                size: None,
-            };
+            let directory = DirEntry::directory;
+            let photo = DirEntry::file;
             Ok(match path {
                 "/Photos" => vec![
                     directory("summer"),
@@ -416,14 +406,9 @@ mod tests {
     fn the_server_keeps_answering_after_a_request_it_could_not_handle() {
         let mut transport = MockFtpTransport::new();
         transport.expect_is_connected().return_const(true);
-        transport.expect_list_dir().returning(|_| {
-            Ok(vec![DirEntry {
-                name: "a.jpg".to_string(),
-                kind: EntryKind::File,
-                modified: None,
-                size: None,
-            }])
-        });
+        transport
+            .expect_list_dir()
+            .returning(|_| Ok(vec![DirEntry::file("a.jpg")]));
         let (address, _) = start(transport);
 
         send(

@@ -533,7 +533,7 @@ mod tests {
     use mockall::predicate::eq;
 
     use crate::{
-        ftp::{Credentials, DirEntry, EntryKind, FtpAddress, FtpSession, MockFtpTransport},
+        ftp::{Credentials, DirEntry, FtpAddress, FtpSession, MockFtpTransport},
         web::Refresh,
     };
 
@@ -800,18 +800,8 @@ mod tests {
             .with(eq("/Photos/summer"))
             .return_once(|_| {
                 Ok(vec![
-                    DirEntry {
-                        name: "beach".to_string(),
-                        kind: EntryKind::Directory,
-                        modified: None,
-                        size: None,
-                    },
-                    DirEntry {
-                        name: "IMG_1234.jpg".to_string(),
-                        kind: EntryKind::File,
-                        modified: None,
-                        size: None,
-                    },
+                    DirEntry::directory("beach"),
+                    DirEntry::file("IMG_1234.jpg"),
                 ])
             });
 
@@ -894,14 +884,9 @@ mod tests {
     fn handle_returns_the_uploaded_name_when_the_file_was_renamed() {
         let mut transport = MockFtpTransport::new();
         transport.expect_is_connected().return_const(true);
-        transport.expect_list_dir().return_once(|_| {
-            Ok(vec![DirEntry {
-                name: "a.jpg".to_string(),
-                kind: EntryKind::File,
-                modified: None,
-                size: None,
-            }])
-        });
+        transport
+            .expect_list_dir()
+            .return_once(|_| Ok(vec![DirEntry::file("a.jpg")]));
         transport.expect_store().return_once(|_, source| {
             let mut buffer = vec![];
             source.read_to_end(&mut buffer).unwrap();

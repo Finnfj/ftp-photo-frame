@@ -784,10 +784,8 @@ mod tests {
 
     fn entry(name: &str, kind: EntryKind) -> DirEntry {
         DirEntry {
-            name: name.to_string(),
             kind,
-            modified: None,
-            size: None,
+            ..DirEntry::file(name)
         }
     }
 
@@ -802,10 +800,8 @@ mod tests {
                     entry("IMG_2.jpg", EntryKind::File),
                     entry("beach", EntryKind::Directory),
                     DirEntry {
-                        name: "IMG_1.jpg".to_string(),
-                        kind: EntryKind::File,
                         modified: Some(Utc.with_ymd_and_hms(2025, 10, 18, 14, 33, 7).unwrap()),
-                        size: None,
+                        ..DirEntry::file("IMG_1.jpg")
                     },
                     entry("alps", EntryKind::Directory),
                 ])
