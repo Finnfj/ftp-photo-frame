@@ -171,7 +171,10 @@
     gap: .75rem;
     margin: 0;
   }
-  @media (min-width: 40rem) { .facts { grid-template-columns: repeat(4, 1fr); } }
+  /* One row of however many facts there are: three without a motion sensor, four with one */
+  @media (min-width: 40rem) {
+    .facts { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 1fr; }
+  }
   .fact {
     padding: .75rem;
     border-radius: .7rem;
@@ -887,8 +890,9 @@
     return `for ${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
   }
 
-  /* The four things somebody looking at the frame from across the room wants to know, in the
-   * words of the glossary: standby, paused, motion */
+  /* The things somebody looking at the frame from across the room wants to know, in the words of
+   * the glossary: standby, paused, motion. Motion only with a motion sensor, as in Home
+   * Assistant. */
   function factsOf(status) {
     const display = (() => {
       if (status.display_on === null || status.display_on === undefined) {
@@ -911,12 +915,12 @@
       detected: ['Detected', 'somebody is there'],
       clear: ['Clear', 'nobody seen lately'],
       unreadable: ['Unreadable', 'the sensor does not answer', true],
-    }[status.motion] || ['None', 'no sensor reported'];
+    }[status.motion] || ['Unknown', 'not reported yet'];
     const album = status.album_photos === null
       ? ['Not listed', 'yet']
       : [`${status.album_photos}`, status.album_photos === 1 ? 'photo' : 'photos'];
-    return [['Display', ...display], ['Slideshow', ...slideshow], ['Motion', ...motion],
-      ['Album', ...album]];
+    return [['Display', ...display], ['Slideshow', ...slideshow],
+      ...(status.has_motion_sensor ? [['Motion', ...motion]] : []), ['Album', ...album]];
   }
 
   function renderNow(status) {

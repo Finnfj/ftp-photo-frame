@@ -605,7 +605,9 @@ fn status_json(
             "out_of_space": mirror.out_of_space,
         })),
         /* Whether anybody is there and what the display is doing, so that standby and a paused
-         * slideshow can be told from a stall here as well as in Home Assistant */
+         * slideshow can be told from a stall here as well as in Home Assistant. Motion means
+         * something only with a sensor, which a build with the feature may still not have. */
+        "has_motion_sensor": has_motion_sensor,
         "motion": frame.motion.map(|motion| match motion {
             Motion::Detected => "detected",
             Motion::Clear { .. } => "clear",
@@ -1591,6 +1593,20 @@ mod tests {
             body["settings"],
             json!({ "interval": { "seconds": 30, "min": 5, "max": 3600 } })
         );
+    }
+
+    /// So that the page shows motion only with a motion sensor, as Home Assistant does
+    #[test]
+    fn the_status_says_whether_the_frame_has_a_motion_sensor() {
+        let status = |has_motion_sensor| {
+            body(&answer(
+                &with_frame(MockFtpTransport::new(), has_motion_sensor).0,
+                &request(Method::Get, "/api/status"),
+            ))
+        };
+
+        assert_eq!(status(true)["has_motion_sensor"], true);
+        assert_eq!(status(false)["has_motion_sensor"], false);
     }
 
     #[test]
