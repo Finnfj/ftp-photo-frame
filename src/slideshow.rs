@@ -1,5 +1,6 @@
 use std::{
     fmt,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -186,6 +187,8 @@ impl<A: ApiClient, R: Random> Slideshow<A, R> {
                     break Ok(BytesPhoto {
                         bytes: photo_bytes_result?,
                         info: self.get_photo_info_from_exif(&photo),
+                        key: self.api_client.photo_facts(&photo).key,
+                        file: self.api_client.shareable_file(&photo),
                     });
                 }
             }
@@ -260,6 +263,14 @@ pub struct BytesPhoto {
 
     /// Photo shooting info to display on the screen, e.g. "10/18/25 Copenhagen, Denmark"
     pub info: String,
+
+    /// Which photo this is, as the backend names it. Carried to the display so that what is on
+    /// screen can be told by name rather than as "a photo".
+    pub key: String,
+
+    /// A file holding it the way it is shown, small enough to hand on, when there is one. See
+    /// [ApiClient::shareable_file].
+    pub file: Option<PathBuf>,
 }
 
 /// Photo has been removed since we fetched its metadata, try next one.
@@ -350,6 +361,8 @@ mod tests {
             BytesPhoto {
                 bytes: Bytes::from_static(&[42, 1, 255, 50]),
                 info: "10/18/25 Copenhagen, Denmark".to_string(),
+                key: "1".to_string(),
+                file: None,
             }
         );
 
@@ -430,6 +443,8 @@ mod tests {
             BytesPhoto {
                 bytes: Bytes::from_static(&[42, 1, 255, 50]),
                 info: "10/18/25 Copenhagen, Denmark".to_string(),
+                key: "1".to_string(),
+                file: None,
             }
         );
 
@@ -821,6 +836,8 @@ mod tests {
             BytesPhoto {
                 bytes: Bytes::from_static(&[42, 1, 255, 50]),
                 info: "".to_string(),
+                key: "a.jpg".to_string(),
+                file: None,
             }
         );
         assert_eq!(

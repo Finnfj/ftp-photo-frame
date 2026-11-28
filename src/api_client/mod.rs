@@ -38,6 +38,15 @@ pub trait ApiClient {
     /// narrowest thing they all have.
     fn photo_facts(&self, photo: &Self::Photo) -> PhotoFacts;
 
+    /// A file on this machine holding the photo the way it is shown, small enough to hand on --
+    /// to Home Assistant, say -- every time the photo changes. [None] when there is no such file.
+    ///
+    /// Only [crate::mirror] keeps photos on disk, so every other backend has none.
+    fn shareable_file(&self, photo: &Self::Photo) -> Option<std::path::PathBuf> {
+        let _ = photo;
+        None
+    }
+
     /// Work worth doing while nothing is being asked of the backend.
     ///
     /// Called by the fetcher while it waits for the display to take a photo, which on a frame with

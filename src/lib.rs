@@ -32,7 +32,7 @@ use crate::{
     cli::{Backend, Cli},
     diagnostics::{DISPLAY, Diagnostics, FETCHER},
     env::Env,
-    frame_state::{Command, Commands, DisplayMode, FrameState, Settings},
+    frame_state::{Command, Commands, CurrentPhoto, DisplayMode, FrameState, Settings},
     ftp::SuppaFtpTransport,
     http::{CookieStore, HttpClient},
     img::{DynamicImage, Framed},
@@ -417,6 +417,7 @@ fn start_mqtt(
             version: version.to_string(),
         },
         has_motion_sensor,
+        publish_photo: cli.mqtt_publish_photo,
     };
     Ok(Some(mqtt::start(
         config,
@@ -623,7 +624,13 @@ where
                 sdl.swap_textures();
                 current_image = next_photo.image;
                 diagnostics.doing(DISPLAY, "showing a photo");
-                diagnostics.photo_shown("a photo");
+                diagnostics.photo_shown(
+                    next_photo
+                        .shown
+                        .as_ref()
+                        .map_or("an error screen", |photo| photo.key.as_str()),
+                );
+                frame_state.set_current_photo(next_photo.shown);
             }
         };
         if loop_result.is_err() {
@@ -670,7 +677,7 @@ where
             loop {
                 diagnostics.doing(FETCHER, "fetching the next photo");
                 let photo_result = slideshow.get_next_photo().and_then(|photo| {
-                    diagnostics.photo_fetched("a photo");
+                    diagnostics.photo_fetched(photo.key.as_str());
                     diagnostics.doing(FETCHER, "decoding and scaling the photo");
                     load_image_from_memory(&photo.bytes).map(|image| {
                         DynamicImagePhoto::new(
@@ -680,6 +687,10 @@ where
                                 cli.background,
                             ),
                             photo.info,
+                            CurrentPhoto {
+                                key: photo.key,
+                                file: photo.file,
+                            },
                         )
                     })
                 });
@@ -729,17 +740,24 @@ fn load_image_from_memory(bytes: &[u8]) -> Result<DynamicImage> {
 struct DynamicImagePhoto {
     image: DynamicImage,
     info: String,
+    /// Which photo this is, or [None] for the error screen
+    shown: Option<CurrentPhoto>,
 }
 
 impl DynamicImagePhoto {
-    fn new(image: DynamicImage, info: String) -> Self {
-        Self { image, info }
+    fn new(image: DynamicImage, info: String, shown: CurrentPhoto) -> Self {
+        Self {
+            image,
+            info,
+            shown: Some(shown),
+        }
     }
 
     fn error(screen_size: (u32, u32), rotation: cli::Rotation) -> Result<Self> {
         Ok(Self {
             image: asset::error_screen(screen_size, rotation)?,
             info: "".to_string(),
+            shown: None,
         })
     }
 }

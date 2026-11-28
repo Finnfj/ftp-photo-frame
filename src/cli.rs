@@ -261,6 +261,14 @@ pub struct Cli {
         requires = "mqtt_broker"
     )]
     pub mqtt_discovery_prefix: String,
+
+    /// Also send the photo on screen to Home Assistant, not only its name. Requires --mqtt-broker
+    ///
+    /// Off by default, because every photo shown then ends up on the broker and in Home
+    /// Assistant's history and backups. Sent only when the photo changes while the display is on,
+    /// and only as the screen-sized copy -- or the original, if it is small enough to need none
+    #[arg(long = "mqtt-publish-photo", requires = "mqtt_broker")]
+    pub mqtt_publish_photo: bool,
 }
 
 fn try_parse_device_id(arg: &str) -> Result<String> {
@@ -483,6 +491,7 @@ mod tests {
     #[test]
     fn mqtt_options_other_than_the_broker_require_it() {
         for argument in [
+            "--mqtt-publish-photo",
             "--mqtt-user=frame",
             "--mqtt-device-id=frame",
             "--mqtt-discovery-prefix=ha",

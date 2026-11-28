@@ -82,6 +82,11 @@ impl Renderer {
         }
     }
 
+    /// Whether a photo of this size is shown as it is, with no rendering made for it
+    fn is_small_enough(&self, (width, height): (u32, u32)) -> bool {
+        width.max(height) <= self.longest_edge
+    }
+
     /// Identifies what this renderer produces. Stored beside each render so that a frame moved to
     /// a different screen re-renders rather than serving images cut for the old one.
     fn signature(&self) -> String {
@@ -95,7 +100,7 @@ impl Renderer {
         let image = crate::img::load_from_memory(original)?;
         let (width, height) = (image.width(), image.height());
         let longest = width.max(height);
-        if longest <= self.longest_edge {
+        if self.is_small_enough((width, height)) {
             return Ok(None);
         }
         let scale = f64::from(self.longest_edge) / f64::from(longest);
@@ -857,6 +862,23 @@ impl<A: ApiClient> ApiClient for Mirror<A> {
                 Err(PhotoNotFound(anyhow!("{} is not mirrored yet", photo.key)).into())
             }
         }
+    }
+
+    /// The rendering when there is one. The original only when it is small enough to be shown as
+    /// it is, i.e. no rendering is ever coming; a large photo whose rendering is still outstanding
+    /// gets [None] rather than its original, which can be many megabytes.
+    ///
+    /// "Small enough" comes from the original's header, so this costs no decode.
+    fn shareable_file(&self, photo: &Self::Photo) -> Option<PathBuf> {
+        if let Some(rendered) = self.render_file_for(&photo.key)
+            && fs::metadata(&rendered).is_ok_and(|metadata| metadata.len() > 0)
+        {
+            return Some(rendered);
+        }
+        let renderer = self.renderer?;
+        let original = self.file_for(&photo.key)?;
+        let size = image::image_dimensions(&original).ok()?;
+        renderer.is_small_enough(size).then_some(original)
     }
 
     fn work_while_idle(&self) -> bool {
@@ -1636,6 +1658,69 @@ mod tests {
             served.len(),
             PHOTO.len(),
             "with no rendering on disk the original is what there is"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /* The file that may be handed on, e.g. to Home Assistant */
+
+    #[test]
+    fn the_rendering_is_the_file_to_share() {
+        let directory = temporary_directory("share-rendered");
+        let mirror = open_with_screen(FakeApiClient::with_album(&["a.jpg"]), &directory, (64, 48));
+        let photos = mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+        while mirror.work_while_idle() {}
+
+        let file = mirror
+            .shareable_file(&photos[0])
+            .expect("there is a rendering");
+
+        assert!(
+            file.starts_with(directory.join("renders")),
+            "was {}",
+            file.display()
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_photo_small_enough_to_need_no_rendering_is_shared_as_it_is() {
+        let directory = temporary_directory("share-small");
+        /* A screen bigger than the photo, so no rendering is ever made */
+        let mirror = open_with_screen(
+            FakeApiClient::with_album(&["a.jpg"]),
+            &directory,
+            (10_000, 10_000),
+        );
+        let photos = mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+        while mirror.work_while_idle() {}
+
+        let file = mirror
+            .shareable_file(&photos[0])
+            .expect("the original is small");
+
+        assert!(
+            file.starts_with(directory.join("photos")),
+            "was {}",
+            file.display()
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_large_photo_without_its_rendering_yet_is_not_shared() {
+        let directory = temporary_directory("share-outstanding");
+        let mirror = open_with_screen(FakeApiClient::with_album(&["a.jpg"]), &directory, (64, 48));
+        let photos = mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
+        while mirror.work_while_idle() {}
+        for file in fs::read_dir(directory.join("renders")).unwrap().flatten() {
+            fs::remove_file(file.path()).unwrap();
+        }
+
+        assert_eq!(
+            mirror.shareable_file(&photos[0]),
+            None,
+            "the original would be the whole photo, not something to send every interval"
         );
         let _ = fs::remove_dir_all(&directory);
     }

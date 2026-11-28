@@ -5,7 +5,10 @@
 //! The topics and the discovery payload follow Home Assistant's MQTT device discovery
 //! (<https://www.home-assistant.io/integrations/mqtt/>), see ADR 0003.
 
-use std::time::{Duration, Instant};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use serde_json::{Value, json};
 
@@ -32,6 +35,9 @@ const OFF: &str = "OFF";
 pub struct Message {
     pub topic: String,
     pub payload: Vec<u8>,
+    /// When set, the payload is this file's contents instead, read only when the message is sent.
+    /// Keeps the publisher free of I/O, and a photo out of memory until it is needed.
+    pub file: Option<PathBuf>,
     /// Retained, so that Home Assistant gets the last value straight after its own restart
     pub retain: bool,
 }
@@ -41,7 +47,15 @@ impl Message {
         Self {
             topic: topic.to_string(),
             payload: payload.into(),
+            file: None,
             retain: true,
+        }
+    }
+
+    fn retained_file(topic: &str, file: PathBuf) -> Self {
+        Self {
+            file: Some(file),
+            ..Self::retained(topic, Vec::new())
         }
     }
 }
@@ -100,6 +114,11 @@ const DISPLAY_MODE: &str = "display_mode";
 const PAUSED: &str = "paused";
 const NEXT_PHOTO: &str = "next_photo";
 const PRESS: &str = "PRESS";
+const CURRENT_PHOTO: &str = "current_photo";
+const CURRENT_PHOTO_IMAGE: &str = "current_photo_image";
+
+/// Home Assistant keeps no more than this many characters of a state
+const LONGEST_STATE: usize = 255;
 
 /// A setting's name in topics and in Home Assistant
 const fn setting_control(setting: Setting) -> (&'static str, &'static str) {
@@ -120,12 +139,17 @@ struct Published {
     display_mode: Option<DisplayMode>,
     paused: Option<bool>,
     settings: Option<frame_state::Settings>,
+    /// The key of the photo last reported, [None] inside when it was none
+    current_photo: Option<Option<String>>,
 }
 
 pub struct Publisher {
     device: Device,
     topics: Topics,
     has_motion_sensor: bool,
+    /// Whether the photo on screen itself is sent, not only its name. Off unless asked for: every
+    /// photo would otherwise end up on the broker's disk and in Home Assistant's history.
+    publish_photo: bool,
     published: Published,
     /// The settings the frame was started with
     command_line: frame_state::Settings,
@@ -151,6 +175,7 @@ impl Publisher {
         device: Device,
         discovery_prefix: &str,
         has_motion_sensor: bool,
+        publish_photo: bool,
         command_line: frame_state::Settings,
     ) -> Self {
         let topics = Topics::new(discovery_prefix, &device.id);
@@ -158,6 +183,7 @@ impl Publisher {
             device,
             topics,
             has_motion_sensor,
+            publish_photo,
             published: Published::default(),
             command_line,
             watching_since: None,
@@ -255,6 +281,14 @@ impl Publisher {
             Message::retained(&self.topics.discovery, self.discovery_payload().to_string()),
             Message::retained(&self.topics.availability, ONLINE),
         ];
+        if !self.publish_photo {
+            /* An empty retained message deletes the stored one (MQTT 3.1.1, 3.3.1.3), so a photo
+             * kept from when publishing was on does not stay on the broker's disk */
+            messages.push(Message::retained(
+                &self.topics.state(CURRENT_PHOTO_IMAGE),
+                Vec::new(),
+            ));
+        }
         messages.extend(self.on_tick(now, reading));
         messages
     }
@@ -329,6 +363,28 @@ impl Publisher {
                 messages.push(Message::retained(
                     &self.topics.state(setting_control(setting).0),
                     value.as_secs().to_string(),
+                ));
+            }
+        }
+
+        let current_key = frame.current_photo.as_ref().map(|photo| photo.key.clone());
+        if self.published.current_photo.as_ref() != Some(&current_key) {
+            self.published.current_photo = Some(current_key);
+            messages.push(Message::retained(
+                &self.topics.state(CURRENT_PHOTO),
+                current_photo_payload(frame.current_photo.as_ref()).to_string(),
+            ));
+            /* Only what somebody could be looking at, and only a file small enough to send */
+            if self.publish_photo
+                && frame.display_on
+                && let Some(file) = frame
+                    .current_photo
+                    .as_ref()
+                    .and_then(|photo| photo.file.clone())
+            {
+                messages.push(Message::retained_file(
+                    &self.topics.state(CURRENT_PHOTO_IMAGE),
+                    file,
                 ));
             }
         }
@@ -432,6 +488,28 @@ impl Publisher {
                 json!({ "device_class": "data_size", "unit_of_measurement": "B" }),
             ),
         });
+        components[CURRENT_PHOTO] = json!({
+            "p": "sensor",
+            "name": "Current photo",
+            "unique_id": unique_id(CURRENT_PHOTO),
+            "icon": "mdi:image",
+            "state_topic": self.topics.state(CURRENT_PHOTO),
+            "value_template": "{{ value_json.name }}",
+            "json_attributes_topic": self.topics.state(CURRENT_PHOTO),
+            "json_attributes_template": "{{ {'path': value_json.path} | tojson }}",
+        });
+        components[CURRENT_PHOTO_IMAGE] = if self.publish_photo {
+            json!({
+                "p": "image",
+                "name": "Current photo",
+                "unique_id": unique_id(CURRENT_PHOTO_IMAGE),
+                "image_topic": self.topics.state(CURRENT_PHOTO_IMAGE),
+                "content_type": "image/jpeg",
+            })
+        } else {
+            /* The platform alone removes a component that an earlier run announced */
+            json!({ "p": "image" })
+        };
         components[DISPLAY_MODE] = json!({
             "p": "select",
             "name": "Display mode",
@@ -524,6 +602,19 @@ fn diagnostics_payload(snapshot: &diagnostics::Snapshot) -> Value {
     })
 }
 
+/// The photo on screen: its file name as the state, cut to what Home Assistant keeps, and the whole
+/// key as an attribute. `null` while there is none, which Home Assistant shows as unknown.
+fn current_photo_payload(photo: Option<&frame_state::CurrentPhoto>) -> Value {
+    let Some(photo) = photo else {
+        return json!({ "name": null, "path": null });
+    };
+    let name = photo.key.rsplit('/').next().unwrap_or(&photo.key);
+    json!({
+        "name": name.chars().take(LONGEST_STATE).collect::<String>(),
+        "path": photo.key,
+    })
+}
+
 /// A setting from Home Assistant: a whole number of seconds in the setting's range. Home Assistant
 /// may send "60.0" for 60.
 fn seconds(payload: &str, setting: Setting) -> Option<Duration> {
@@ -554,7 +645,7 @@ mod tests {
 
     use crate::{
         diagnostics::{AgedEvent, MirrorReport},
-        frame_state::{Command, DisplayMode, Setting, Settings},
+        frame_state::{Command, CurrentPhoto, DisplayMode, Setting, Settings},
     };
 
     const INTERVAL: Duration = Duration::from_secs(30);
@@ -574,7 +665,13 @@ mod tests {
     }
 
     fn publisher(has_motion_sensor: bool) -> Publisher {
-        Publisher::new(device(), "homeassistant", has_motion_sensor, SETTINGS)
+        Publisher::new(
+            device(),
+            "homeassistant",
+            has_motion_sensor,
+            false,
+            SETTINGS,
+        )
     }
 
     fn frame(motion: Option<Motion>, display_on: bool) -> frame_state::Snapshot {
@@ -584,6 +681,7 @@ mod tests {
             display_mode: DisplayMode::Automatic,
             paused: false,
             settings: SETTINGS,
+            current_photo: None,
         }
     }
 
@@ -685,6 +783,10 @@ mod tests {
         let components = payload["cmps"].as_object().unwrap();
         for (key, component) in components {
             assert!(component["p"].is_string(), "{key} needs a platform");
+            if component.as_object().unwrap().len() == 1 {
+                /* The platform alone is how a component is removed */
+                continue;
+            }
             assert_eq!(
                 component["unique_id"],
                 format!("syno_photo_frame_display_{key}"),
@@ -1276,5 +1378,196 @@ mod tests {
             &on,
             Some(INTERVAL * 103 + Duration::from_secs(1))
         ));
+    }
+
+    /* The photo on screen */
+
+    fn showing(
+        mut frame: frame_state::Snapshot,
+        key: &str,
+        file: Option<&str>,
+    ) -> frame_state::Snapshot {
+        frame.current_photo = Some(CurrentPhoto {
+            key: key.to_string(),
+            file: file.map(PathBuf::from),
+        });
+        frame
+    }
+
+    fn photo_publisher() -> Publisher {
+        Publisher::new(device(), "homeassistant", true, true, SETTINGS)
+    }
+
+    const NAME_TOPIC: &str = "syno-photo-frame/display/current_photo";
+    const IMAGE_TOPIC: &str = "syno-photo-frame/display/current_photo_image";
+
+    fn images(messages: &[Message]) -> Vec<&Message> {
+        messages
+            .iter()
+            .filter(|message| message.topic == IMAGE_TOPIC && message.file.is_some())
+            .collect()
+    }
+
+    #[test]
+    fn the_photo_on_screen_is_named_by_its_file_with_the_whole_path_beside_it() {
+        let (mut publisher, connected) = connected(true);
+        let messages = tick(
+            &mut publisher,
+            Instant::now(),
+            &showing(frame(clear(), true), "/Photos/holiday/beach.jpg", None),
+            &diagnostics(None),
+        );
+
+        assert_eq!(
+            serde_json::from_str::<Value>(payload_on(&connected, NAME_TOPIC).unwrap()).unwrap(),
+            json!({ "name": null, "path": null }),
+            "before the first photo there is none, which Home Assistant shows as unknown"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(payload_on(&messages, NAME_TOPIC).unwrap()).unwrap(),
+            json!({ "name": "beach.jpg", "path": "/Photos/holiday/beach.jpg" })
+        );
+    }
+
+    #[test]
+    fn a_name_too_long_for_a_state_is_cut_to_what_home_assistant_keeps() {
+        let long = "x".repeat(300);
+        let payload = current_photo_payload(Some(&CurrentPhoto {
+            key: format!("/Photos/{long}"),
+            file: None,
+        }));
+
+        assert_eq!(payload["name"].as_str().unwrap().chars().count(), 255);
+        assert_eq!(payload["path"], format!("/Photos/{long}"));
+    }
+
+    #[test]
+    fn the_name_is_published_only_when_the_photo_changes() {
+        let (mut publisher, _) = connected(true);
+        let now = Instant::now();
+        let a = showing(frame(clear(), true), "a.jpg", None);
+        tick(&mut publisher, now, &a, &diagnostics(None));
+
+        let again = tick(&mut publisher, now, &a, &diagnostics(None));
+
+        assert!(payload_on(&again, NAME_TOPIC).is_none());
+    }
+
+    #[test]
+    fn with_photo_publishing_on_the_photo_is_sent_from_its_file() {
+        let mut publisher = photo_publisher();
+        let now = Instant::now();
+        connect(
+            &mut publisher,
+            now,
+            &frame(clear(), true),
+            &diagnostics(None),
+        );
+
+        let messages = tick(
+            &mut publisher,
+            now,
+            &showing(frame(clear(), true), "a.jpg", Some("/album/renders/a.jpg")),
+            &diagnostics(None),
+        );
+
+        assert_eq!(
+            images(&messages),
+            vec![&Message::retained_file(
+                IMAGE_TOPIC,
+                PathBuf::from("/album/renders/a.jpg")
+            )]
+        );
+    }
+
+    #[test]
+    fn no_photo_is_sent_while_the_display_is_off() {
+        let mut publisher = photo_publisher();
+        let now = Instant::now();
+        connect(
+            &mut publisher,
+            now,
+            &frame(clear(), false),
+            &diagnostics(None),
+        );
+
+        let messages = tick(
+            &mut publisher,
+            now,
+            &showing(frame(clear(), false), "a.jpg", Some("/album/renders/a.jpg")),
+            &diagnostics(None),
+        );
+
+        assert!(images(&messages).is_empty());
+        assert!(
+            payload_on(&messages, NAME_TOPIC).is_some(),
+            "the name costs nothing and is still sent"
+        );
+    }
+
+    #[test]
+    fn a_photo_with_no_file_small_enough_is_named_but_not_sent() {
+        let mut publisher = photo_publisher();
+        let now = Instant::now();
+        connect(
+            &mut publisher,
+            now,
+            &frame(clear(), true),
+            &diagnostics(None),
+        );
+
+        let messages = tick(
+            &mut publisher,
+            now,
+            &showing(frame(clear(), true), "huge.jpg", None),
+            &diagnostics(None),
+        );
+
+        assert!(images(&messages).is_empty());
+        assert!(payload_on(&messages, NAME_TOPIC).is_some());
+    }
+
+    #[test]
+    fn a_reconnect_sends_the_photo_again() {
+        let mut publisher = photo_publisher();
+        let now = Instant::now();
+        let on_screen = showing(frame(clear(), true), "a.jpg", Some("/album/renders/a.jpg"));
+        connect(&mut publisher, now, &on_screen, &diagnostics(None));
+
+        let again = connect(&mut publisher, now, &on_screen, &diagnostics(None));
+
+        assert_eq!(images(&again).len(), 1);
+    }
+
+    #[test]
+    fn with_photo_publishing_on_the_image_entity_is_announced() {
+        let mut publisher = photo_publisher();
+        let payload = discovery(&connect(
+            &mut publisher,
+            Instant::now(),
+            &frame(clear(), true),
+            &diagnostics(None),
+        ));
+
+        let image = &payload["cmps"]["current_photo_image"];
+        assert_eq!(image["p"], "image");
+        assert_eq!(image["image_topic"], IMAGE_TOPIC);
+        assert_eq!(image["content_type"], "image/jpeg");
+        assert_eq!(payload["cmps"]["current_photo"]["p"], "sensor");
+    }
+
+    #[test]
+    fn with_photo_publishing_off_the_image_entity_and_any_kept_photo_are_removed() {
+        let (_, messages) = connected(true);
+
+        assert_eq!(
+            discovery(&messages)["cmps"]["current_photo_image"],
+            json!({ "p": "image" })
+        );
+        let clearing = messages
+            .iter()
+            .find(|message| message.topic == IMAGE_TOPIC)
+            .expect("the kept photo has to be cleared");
+        assert!(clearing.payload.is_empty() && clearing.retain && clearing.file.is_none());
     }
 }

@@ -526,6 +526,16 @@ Assistant side beyond the broker. The device has:
 - **Display**: whether the frame has the display switched on.
 - **Stalled**: a problem sensor that comes on when the photo has not
   changed for three intervals while the display is on.
+- **Current photo**: the file name of the photo on screen, with its
+  whole path as an attribute. For a Synology or Immich album this is the
+  photo's ID, since that is all the frame knows it by.
+- With `--mqtt-publish-photo`, also **the photo itself**, as an image
+  entity. It is off by default, because every photo shown then ends up
+  on the broker and in Home Assistant's history and backups. The frame
+  sends the copy it keeps scaled for the screen, or the original if that
+  is small enough to need none, and only when the photo changes while
+  the display is on. Leaving the option out again removes the entity and
+  the last photo from the broker.
 - Diagnostics: time since the last photo change, how long ago the album
   last reached the server, and the size of the album and of the frame's
   copy of it. These are ages rather than dates on purpose: a Raspberry

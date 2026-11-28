@@ -54,6 +54,14 @@ const GOODBYE_TIMEOUT: Duration = Duration::from_secs(2);
 /// client's queue full
 const REQUEST_CAPACITY: usize = 32;
 
+/// The largest photo sent to Home Assistant. A screen-sized rendering is well under a megabyte;
+/// this is the limit for an original that turned out bigger than expected.
+const LONGEST_PHOTO: usize = 4 * 1024 * 1024;
+
+/// What the frame accepts from the broker: commands and Home Assistant's status, all tiny.
+/// rumqttc's own default.
+const LONGEST_INCOMING: usize = 10 * 1024;
+
 pub struct Config {
     pub host: String,
     pub port: u16,
@@ -62,6 +70,7 @@ pub struct Config {
     pub discovery_prefix: String,
     pub device: Device,
     pub has_motion_sensor: bool,
+    pub publish_photo: bool,
 }
 
 /// What the connection thread tells the publishing thread
@@ -105,6 +114,7 @@ pub fn start(
         config.device.clone(),
         &config.discovery_prefix,
         config.has_motion_sensor,
+        config.publish_photo,
         frame_state.snapshot().settings,
     );
 
@@ -114,6 +124,8 @@ pub fn start(
         config.port,
     );
     options.set_keep_alive(KEEP_ALIVE);
+    /* Room for a photo on the way out; the rest of the protocol stays far below this */
+    options.set_max_packet_size(LONGEST_INCOMING, LONGEST_PHOTO + 1024);
     let will = publisher.last_will();
     options.set_last_will(LastWill::new(
         will.topic,
@@ -279,14 +291,36 @@ fn publish_loop(
 
 /// Never waits: a full queue means the broker is away, and everything is sent again on reconnect
 fn send(client: &Client, message: Message) {
-    if let Err(error) = client.try_publish(
-        message.topic,
-        QoS::AtLeastOnce,
-        message.retain,
-        message.payload,
-    ) {
+    let payload = match &message.file {
+        None => message.payload,
+        Some(file) => match photo_payload(file) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                log::warn!("Not sending {} to Home Assistant: {error}", file.display());
+                return;
+            }
+        },
+    };
+    if let Err(error) = client.try_publish(message.topic, QoS::AtLeastOnce, message.retain, payload)
+    {
         log::debug!("MQTT message dropped: {error}");
     }
+}
+
+/// A photo file's contents, if it is something Home Assistant's image entity can show as
+/// announced: a JPEG, of a size worth sending
+fn photo_payload(file: &std::path::Path) -> Result<Vec<u8>> {
+    let length = std::fs::metadata(file)?.len();
+    if length > LONGEST_PHOTO as u64 {
+        bail!("it is {length} bytes, more than the {LONGEST_PHOTO} sent at most")
+    }
+    let bytes = std::fs::read(file)?;
+    /* The image entity is announced as image/jpeg; a PNG original small enough to need no
+     * rendering would be shown as a broken image */
+    if !bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        bail!("it is not a JPEG")
+    }
+    Ok(bytes)
 }
 
 /// Between one and five seconds, as Home Assistant recommends a random delay before answering its
@@ -372,6 +406,25 @@ mod tests {
         ] {
             assert!(broker(url).is_err(), "{url} must be refused");
         }
+    }
+
+    #[test]
+    fn a_jpeg_is_sent_as_it_is() {
+        let directory = std::env::temp_dir().join(format!("mqtt-photo-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let jpeg = directory.join("a.jpg");
+        let png = directory.join("b.png");
+        let bytes = include_bytes!("../../assets/test_loading.jpeg");
+        std::fs::write(&jpeg, bytes).unwrap();
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        assert_eq!(photo_payload(&jpeg).unwrap(), bytes);
+        assert!(
+            photo_payload(&png).is_err(),
+            "a PNG would show as a broken image"
+        );
+        assert!(photo_payload(&directory.join("missing.jpg")).is_err());
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]

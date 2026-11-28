@@ -9,6 +9,7 @@
 use std::{
     fmt,
     ops::RangeInclusive,
+    path::PathBuf,
     sync::{
         Mutex, MutexGuard, PoisonError,
         mpsc::{self, Receiver, Sender},
@@ -160,8 +161,17 @@ impl Commands {
     }
 }
 
+/// The photo on screen
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CurrentPhoto {
+    /// Its name as the backend gives it: the path for an FTP album, an ID for the others
+    pub key: String,
+    /// A file holding it the way it is shown, small enough to hand on, when there is one
+    pub file: Option<PathBuf>,
+}
+
 /// A copy of the frame's state at one moment
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
     /// [None] when the frame has no motion sensor
     pub motion: Option<Motion>,
@@ -171,6 +181,8 @@ pub struct Snapshot {
     pub display_mode: DisplayMode,
     pub paused: bool,
     pub settings: Settings,
+    /// [None] before the first photo, and while an error screen is shown
+    pub current_photo: Option<CurrentPhoto>,
 }
 
 #[derive(Debug)]
@@ -187,12 +199,17 @@ impl FrameState {
                 display_mode: DisplayMode::default(),
                 paused: false,
                 settings,
+                current_photo: None,
             }),
         }
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        *self.lock()
+        self.lock().clone()
+    }
+
+    pub fn set_current_photo(&self, current_photo: Option<CurrentPhoto>) {
+        self.lock().current_photo = current_photo;
     }
 
     pub fn set_motion(&self, motion: Motion) {

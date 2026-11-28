@@ -6,8 +6,8 @@
 # What it covers is what the unit tests in src/mqtt cannot: a real broker in between. The frame
 # starting before the broker, discovery and states arriving, Home Assistant's birth message, a
 # broker restart, the status page, the controls -- display mode, pause, next photo and a setting
-# the broker keeps across a restart -- a clean exit saying goodbye, and a killed frame leaving its
-# last will behind.
+# the broker keeps across a restart -- the photo on screen by name and, when asked for, as an
+# image, a clean exit saying goodbye, and a killed frame leaving its last will behind.
 #
 #   BIN     the frame binary, built with --features mqtt,web (default target/debug/syno-photo-frame)
 #   PYTHON  a python3 that can import pyftpdlib (default python3)
@@ -97,12 +97,23 @@ stop_broker() { kill "$BROKER"; wait "$BROKER" 2>/dev/null; }
 port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
 # Every message the broker carries, one per line as "topic payload". mosquitto_sub reconnects by
-# itself, so one subscriber outlives the broker restart.
+# itself, so one subscriber outlives the broker restart. The photo itself is binary and would
+# break the lines, so it is left out here and fetched on its own.
 start_subscriber() {
   mosquitto_sub -h 127.0.0.1 -p $BROKER_PORT -u $USER_NAME -P $PASS -v \
-    -t 'syno-photo-frame/#' -t 'homeassistant/#' >>"$WORK/messages.log" 2>&1 &
+    -t 'syno-photo-frame/#' -t 'homeassistant/#' -T "$BASE/current_photo_image" \
+    >>"$WORK/messages.log" 2>&1 &
   SUB=$!
 }
+
+# The photo kept on the broker, written to a file; fails when there is none
+fetch_photo() {
+  rm -f "$WORK/photo.jpg"
+  mosquitto_sub -h 127.0.0.1 -p $BROKER_PORT -u $USER_NAME -P $PASS -C 1 -W 3 -N \
+    -t "$BASE/current_photo_image" >"$WORK/photo.jpg" 2>/dev/null
+  [ -s "$WORK/photo.jpg" ]
+}
+is_jpeg() { [ "$(head -c 3 "$WORK/photo.jpg" | od -An -tx1 | tr -d ' ')" = "ffd8ff" ]; }
 
 # Stands in for vcgencmd: records what the frame asked the display to do
 cat >"$WORK/display-power" <<EOF
@@ -112,14 +123,16 @@ EOF
 chmod +x "$WORK/display-power"
 touch "$WORK/power.log"
 
-start_frame() { # log name
+start_frame() { # log name, then any extra options
+  local name=$1
+  shift
   SDL_VIDEODRIVER=dummy SYNO_PHOTO_FRAME_PASSWORD=testerpass \
     SYNO_PHOTO_FRAME_MQTT_PASSWORD=$PASS SYNO_PHOTO_FRAME_WEB_PASSWORD=$PASS RUST_LOG=info \
     "$BIN" "ftp://tester@127.0.0.1:$FTP_PORT/Photos" --mirror-dir "$WORK/mirror" \
     --disable-update-check --interval 5 --transition none --web-bind "127.0.0.1:$WEB_PORT" \
     --display-power-command "$WORK/display-power {state}" \
     --mqtt-broker "mqtt://127.0.0.1:$BROKER_PORT" --mqtt-user $USER_NAME \
-    --mqtt-device-id $DEVICE >"$WORK/frame-$1.log" 2>&1 &
+    --mqtt-device-id $DEVICE "$@" >"$WORK/frame-$name.log" 2>&1 &
   FRAME=$!
 }
 
@@ -203,7 +216,7 @@ config=$(payload_after 0 "$DISCOVERY")
 ok "the discovery payload names device and origin" \
   json_check "$config" 'd["dev"]["name"] == "Photo frame (check)" and d["o"]["name"] == "syno-photo-frame"'
 ok "every component has a platform and a unique ID" json_check "$config" \
-  'all(c.get("p") and c.get("unique_id") == "syno_photo_frame_check_" + k for k, c in d["cmps"].items())'
+  'all(c.get("p") and (len(c) == 1 or c.get("unique_id") == "syno_photo_frame_check_" + k) for k, c in d["cmps"].items())'
 ok "without a motion sensor there is no motion entity" json_check "$config" '"motion" not in d["cmps"]'
 ok "the components point at the frame's availability" \
   json_check "$config" 'd["availability"][0]["topic"] == "syno-photo-frame/check/availability"'
@@ -214,6 +227,13 @@ ok "the interval is a number the broker keeps" json_check "$config" \
 ok "without a motion sensor its settings are not offered" json_check "$config" \
   '"motion_hold" not in d["cmps"] and "standby_timeout" not in d["cmps"]'
 ok "the display mode starts as automatic" wait_until 3 arrives 0 "$BASE/display_mode" Automatic
+ok "without --mqtt-publish-photo the image entity is removed" json_check "$config" \
+  'd["cmps"]["current_photo_image"] == {"p": "image"}'
+photo_named() { # mark
+  json_check "$(tail -n +$(($1 + 1)) "$WORK/messages.log" | awk -v t="$BASE/current_photo" '$1 == t { sub(/^[^ ]+ /, ""); last = $0 } END { print last }')" \
+    'd["name"] in ("one.jpg", "two.jpg") and d["path"].endswith(d["name"])'
+}
+ok "the photo on screen is named" wait_until 15 photo_named 0
 
 echo "--- Home Assistant comes online ---"
 ok "the album is mirrored" wait_until 30 mirrored_all
@@ -279,7 +299,7 @@ ok "it disconnects rather than dropping the connection" \
 
 echo "--- a killed frame leaves its last will ---"
 before=$(mark)
-start_frame B
+start_frame B --mqtt-publish-photo
 ok "a second frame connects" wait_until 20 activity_says "connected to"
 ok "and says it is online" wait_until 5 arrives "$before" "$BASE/availability" online
 # Settles rather than arrives: the frame announces the command line's 5 s on connecting, and the
@@ -289,6 +309,11 @@ ok "it takes the interval Home Assistant set over the command line" \
 ok "and says so in its log" grep -q "Interval is 60 s as set in Home Assistant; --interval 5 s" "$WORK/frame-B.log"
 ok "but starts with the display mode automatic again" \
   wait_until 3 arrives "$before" "$BASE/display_mode" Automatic
+config=$(tail -n +$((before + 1)) "$WORK/messages.log" | awk -v t="$DISCOVERY" '$1 == t { sub(/^[^ ]+ /, ""); print; exit }')
+ok "with --mqtt-publish-photo the image entity is announced" json_check "$config" \
+  'd["cmps"]["current_photo_image"]["p"] == "image"'
+ok "and the photo on screen is on the broker" wait_until 15 fetch_photo
+ok "as a JPEG" is_jpeg
 before=$(mark)
 kill -KILL "$FRAME"
 wait "$FRAME" 2>/dev/null
