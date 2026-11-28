@@ -202,7 +202,13 @@ where
     if !matches!(backend, Backend::Ftp) {
         /* The frame's controls only: a Synology or Immich share link gives no way to change what
          * is in the album, and nothing the web app does needs to reach the slideshow */
-        start_web_app(cli, None, control.clone(), Arc::clone(&diagnostics))?;
+        start_web_app(
+            cli,
+            screen_size,
+            None,
+            control.clone(),
+            Arc::clone(&diagnostics),
+        )?;
     }
     match backend {
         Backend::Synology => slideshow_loop(
@@ -256,6 +262,7 @@ where
             .with_password(&cli.password);
             let refresh = start_web_app(
                 cli,
+                screen_size,
                 Some(FtpAlbum {
                     client: &api_client,
                     mirror: mirror::Album::in_directory(&mirror_directory),
@@ -309,6 +316,7 @@ struct FtpAlbum<'a> {
 #[cfg(feature = "web")]
 fn start_web_app(
     cli: &Cli,
+    screen_size: (u32, u32),
     album: Option<FtpAlbum<'_>>,
     control: Control,
     diagnostics: Arc<Diagnostics>,
@@ -321,6 +329,7 @@ fn start_web_app(
         user: cli.web_user.clone(),
         password: password.clone(),
         bind: cli.web_bind,
+        screen: filling(screen_size, cli.rotation),
     };
     let album = album.map(|album| web::FtpAlbum {
         session: album.client.session(),
@@ -475,9 +484,20 @@ fn start_mqtt(
     Ok(None)
 }
 
+/// The shape a photo has to be to fill the screen, once the frame has turned it by `rotation` to
+/// suit a screen hung on its side
+#[cfg(feature = "web")]
+fn filling((width, height): (u32, u32), rotation: cli::Rotation) -> (u32, u32) {
+    match rotation {
+        cli::Rotation::D90 | cli::Rotation::D270 => (height, width),
+        cli::Rotation::D0 | cli::Rotation::D180 => (width, height),
+    }
+}
+
 #[cfg(not(feature = "web"))]
 fn start_web_app(
     cli: &Cli,
+    _: (u32, u32),
     _: Option<FtpAlbum<'_>>,
     _: Control,
     _: Arc<Diagnostics>,
@@ -1738,6 +1758,26 @@ mod tests {
         pub fn with_default_expectations(mut self) -> Self {
             self.expect_var().returning(|_| Ok("en_GB".to_string()));
             self
+        }
+    }
+
+    /// What the editor's "fit the screen" crops to. The frame turns every photo by its rotation
+    /// before fitting it, so on a screen hung on its side a portrait photo is the one that fills it.
+    #[cfg(feature = "web")]
+    #[test]
+    fn a_photo_fills_a_screen_hung_on_its_side_when_it_is_the_other_way_round() {
+        use cli::Rotation::*;
+        for (rotation, filling_shape) in [
+            (D0, (1920, 1080)),
+            (D90, (1080, 1920)),
+            (D180, (1920, 1080)),
+            (D270, (1080, 1920)),
+        ] {
+            assert_eq!(
+                filling((1920, 1080), rotation),
+                filling_shape,
+                "{rotation:?}"
+            );
         }
     }
 }

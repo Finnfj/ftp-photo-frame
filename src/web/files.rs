@@ -6,7 +6,7 @@
 use std::{
     collections::HashSet,
     fmt::{self, Formatter},
-    io::Read,
+    io::{Cursor, Read},
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
@@ -222,6 +222,59 @@ impl<T: FtpTransport> FtpFiles<T> {
 
         change.made();
         Ok(name)
+    }
+
+    /// Writes `bytes` over a photo, keeping its name, and answers with the modification time the
+    /// server reports for it afterwards
+    ///
+    /// Stored under a hidden temporary name first and renamed over the original, for the reason
+    /// [FtpFiles::upload] gives. Unlike an upload this overwrites on purpose: the edit is the
+    /// photo now (ADR 0004).
+    pub fn replace(&self, photo: &str, bytes: &[u8]) -> Result<Option<DateTime<Utc>>> {
+        let path = resolve_photo(&self.session.root, photo)?;
+        let (directory, name) = path
+            .rsplit_once('/')
+            .expect("a resolved photo is an absolute path");
+        let directory = if directory.is_empty() { "/" } else { directory };
+        let change = self.refresh.change();
+
+        let temporary = join(directory, &temporary_name());
+        /* Unlike an upload's, the source is in memory, so a second attempt sends it all again */
+        let stored =
+            self.retrying(|transport| transport.store(&temporary, &mut Cursor::new(bytes)));
+        match stored {
+            Ok(stored) if stored == bytes.len() as u64 => (),
+            Ok(stored) => {
+                self.discard(&temporary);
+                bail!(
+                    "The edited photo ended after {stored} of {} bytes",
+                    bytes.len()
+                );
+            }
+            Err(error) => {
+                self.discard(&temporary);
+                return Err(error);
+            }
+        }
+        if let Err(error) = self.retrying(|transport| transport.rename(&temporary, &path)) {
+            self.discard(&temporary);
+            return Err(error);
+        }
+        log::info!("Replaced {path} with an edit of {} bytes", bytes.len());
+        change.made();
+
+        /* Only for keying the previews, so a listing that fails costs a fresh preview, not the
+         * edit */
+        match self.retrying(|transport| transport.list_dir(directory)) {
+            Ok(entries) => Ok(entries
+                .into_iter()
+                .find(|entry| entry.name == name)
+                .and_then(|entry| entry.modified)),
+            Err(error) => {
+                log::warn!("Could not list {directory} after editing {name}: {error:#}");
+                Ok(None)
+            }
+        }
     }
 
     pub fn delete_photo(&self, photo: &str) -> Result<()> {
@@ -1056,6 +1109,93 @@ mod tests {
         let _ = files.upload("", "IMG_1234.jpg", 5, &mut Cursor::new(b"pho"));
 
         assert!(!asks_for_a_listing(&refresh));
+    }
+
+    /// An edit keeps the photo's name: it goes up hidden, like an upload, and then takes the
+    /// original's place, so the slideshow never sees half a photo
+    #[test]
+    fn replace_writes_the_photo_hidden_and_renames_it_over_the_original() {
+        let edited_at = Utc.with_ymd_and_hms(2026, 11, 28, 9, 15, 2).unwrap();
+        let mut transport = connected();
+        transport
+            .expect_store()
+            .withf(|path, _| path.starts_with("/Photos/summer/.upload-"))
+            .return_once(|_, source| {
+                let mut buffer = vec![];
+                source.read_to_end(&mut buffer).unwrap();
+                assert_eq!(buffer, b"edited");
+                Ok(buffer.len() as u64)
+            });
+        transport
+            .expect_rename()
+            .withf(|from, to| {
+                from.starts_with("/Photos/summer/.upload-") && to == "/Photos/summer/IMG_1234.jpg"
+            })
+            .times(1)
+            .return_once(|_, _| Ok(()));
+        transport
+            .expect_list_dir()
+            .with(eq("/Photos/summer"))
+            .return_once(move |_| {
+                Ok(vec![
+                    DirEntry::file("IMG_1233.jpg"),
+                    DirEntry {
+                        modified: Some(edited_at),
+                        ..DirEntry::file("IMG_1234.jpg")
+                    },
+                ])
+            });
+        let refresh = Refresh::default();
+
+        let modified = files(transport)
+            .with_refresh(refresh.clone())
+            .replace("summer/IMG_1234.jpg", b"edited")
+            .unwrap();
+
+        assert_eq!(
+            modified,
+            Some(edited_at),
+            "the time the server now reports, which the previews are keyed by"
+        );
+        assert!(
+            asks_for_a_listing(&refresh),
+            "the mirror has to fetch the photo again"
+        );
+    }
+
+    #[test]
+    fn a_replacement_that_does_not_arrive_whole_leaves_the_original_alone() {
+        let mut transport = connected();
+        transport.expect_store().return_once(|_, _| Ok(3));
+        transport.expect_rename().never();
+        transport
+            .expect_delete_file()
+            .withf(|path| path.starts_with("/Photos/.upload-"))
+            .times(1)
+            .return_once(|_| Ok(()));
+        let refresh = Refresh::default();
+
+        let result = files(transport)
+            .with_refresh(refresh.clone())
+            .replace("IMG_1234.jpg", b"edited");
+
+        assert!(result.is_err());
+        assert!(!asks_for_a_listing(&refresh));
+    }
+
+    #[test]
+    fn replace_refuses_a_path_that_is_not_a_photo_in_the_album() {
+        for path in ["../../etc/passwd.jpg", "notes.txt", "summer"] {
+            let mut transport = MockFtpTransport::new();
+            transport.expect_store().never();
+
+            let result = files(transport).replace(path, b"edited");
+
+            assert!(
+                result.is_err_and(|error| error.is::<PathRejected>()),
+                "{path}"
+            );
+        }
     }
 
     #[test]

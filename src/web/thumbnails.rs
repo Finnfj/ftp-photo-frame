@@ -32,6 +32,21 @@ const MIN_EMBEDDED_SIZE: u32 = 160;
 /// higher setting is invisible and the difference in bytes is not
 const JPEG_QUALITY: u8 = 75;
 
+/// What a preview is kept under: the photo's path, and the modified time the server reported
+/// for it when there was one
+///
+/// An edit replaces a photo under its own name, so the path alone would go on serving the preview
+/// of what was there before (ADR 0004). The two are joined by a line break, which no path the
+/// web app accepts can contain, so the versions of a photo are found by its path and the break.
+pub fn key(path: &str, modified: Option<&str>) -> String {
+    match modified {
+        Some(modified) => format!("{path}{VERSION_SEPARATOR}{modified}"),
+        None => path.to_string(),
+    }
+}
+
+const VERSION_SEPARATOR: char = '\n';
+
 /// Rendered previews, kept until the budget is used up
 pub struct Thumbnails {
     cache: Mutex<Cache>,
@@ -109,17 +124,22 @@ impl Thumbnails {
         Ok(thumbnail)
     }
 
-    /// Drops the preview of a photo that is gone.
+    /// Drops the previews of a photo that is gone or changed, every version of it.
     ///
-    /// An upload never overwrites, it picks a free name, so the bytes behind a path do not change
-    /// on their own. A path can still be *reused*: delete a directory, create one with the same
-    /// name, upload a photo whose name was seen before, and the old preview would be served for
-    /// the new photo. Deletion is therefore the one thing that has to invalidate, and it has to
-    /// invalidate whole subtrees, not just the photo named.
-    pub fn forget(&self, key: &str) {
-        self.lock().remove(key);
+    /// An upload never overwrites, it picks a free name, and an edit changes the modified time
+    /// the previews are keyed by. A path can still be *reused*: delete a directory, create one
+    /// with the same name, upload a photo whose name was seen before, and on a server that
+    /// reports no modified time the old preview would be served for the new photo. Deletion and
+    /// editing therefore invalidate, and deletion of a directory whole subtrees.
+    pub fn forget(&self, path: &str) {
+        let versions = format!("{path}{VERSION_SEPARATOR}");
+        let mut cache = self.lock();
+        cache.remove(path);
+        cache.remove_under(&versions);
+        drop(cache);
         if let Some(disk) = &self.disk {
-            disk.remove(key);
+            disk.remove(path);
+            disk.remove_under(&versions);
         }
     }
 
@@ -1048,6 +1068,57 @@ mod tests {
              takes its name"
         );
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// An edit keeps the photo's name and changes its modified time, so its previews are kept
+    /// apart by both, and deleting the photo has to drop every one of them
+    #[test]
+    fn forgetting_a_photo_drops_the_previews_of_every_version_of_it() {
+        let directory = temporary_directory("forget-versions");
+        let thumbnails =
+            Thumbnails::new(1024 * 1024).with_disk_cache(directory.clone(), 1024 * 1024);
+        let load = || Ok(Bytes::from_static(TEST_JPEG));
+        let edited = key("summer/a.jpg", Some("2026-11-28T09:15:02+00:00"));
+        thumbnails
+            .get(&key("summer/a.jpg", None), load, load)
+            .unwrap();
+        thumbnails.get(&edited, load, load).unwrap();
+        thumbnails
+            .get(&key("summer/a.jpg.png", None), load, load)
+            .unwrap();
+
+        thumbnails.forget("summer/a.jpg");
+
+        let loads = AtomicUsize::new(0);
+        let count = || {
+            loads.fetch_add(1, Ordering::Relaxed);
+            Ok(Bytes::from_static(TEST_JPEG))
+        };
+        thumbnails.get(&edited, count, count).unwrap();
+        assert!(
+            loads.load(Ordering::Relaxed) > 0,
+            "the edited version's preview was kept"
+        );
+        let left: Vec<String> = fs::read_dir(directory.join(DISK_CACHE_VERSION))
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| DiskCache::key_of(&entry.path()))
+            .collect();
+        assert_eq!(
+            left.len(),
+            2,
+            "only the one just made again and the other photo, was {left:?}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn the_previews_of_two_versions_of_a_photo_are_kept_apart() {
+        assert_ne!(
+            key("a.jpg", Some("2026-11-28T09:15:02+00:00")),
+            key("a.jpg", Some("2026-11-28T09:16:40+00:00"))
+        );
+        assert_ne!(key("a.jpg", None), key("a.jpg", Some("")));
     }
 
     #[test]

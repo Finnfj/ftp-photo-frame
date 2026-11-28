@@ -158,7 +158,7 @@ The frame can serve a small page on the local network for controlling
 it from a phone or a laptop, with the same controls Home Assistant has.
 With the FTP backend the page also manages the photos: browse the
 folders, look at previews, upload photos into a folder of your choice,
-delete photos, and create or remove folders. A Synology Photos or Immich
+crop and turn photos, delete photos, and create or remove folders. A Synology Photos or Immich
 share link offers no way to change what is in the album, so with those
 the page has the controls only. It requires a build with the `web`
 feature (see [Option 2: Build From Source](#option-2-build-from-source))
@@ -201,6 +201,17 @@ photo appears within two `--interval`s rather than one. Note that rebuilding res
 so with `--order by-date` the slideshow returns to the oldest photo,
 and with `--order random` the photos are shuffled again.
 
+Tap a photo and then **Edit** to crop it or turn it a quarter at a time.
+**Fit screen** starts the crop at the shape of the frame's screen, and
+the corners can be dragged from there. **Save** replaces the photo on
+the FTP server under its own name, after one confirmation: there is no
+undo and no backup. A photo that is only turned keeps every pixel, as
+only its orientation (the EXIF tag cameras use for this) changes. A
+cropped photo is encoded once more as a JPEG at high quality, keeping
+the date taken and the rest of the camera's details but not the small
+preview embedded in the file. The change reaches the slideshow the same
+way an upload does.
+
 ##### Diagnosing a frame that has stopped
 
 The **Frame** tab shows what each of the frame's threads
@@ -237,6 +248,11 @@ and never ended is visible as an unpaired line.
   is due. The rest of the round is rebuilt immediately, so it does not
   come round again
 * A single upload is limited to 64 MB
+* Only JPEG and PNG photos can be edited. Turning a photo by its
+  orientation relies on the server reporting modification times (MLSD):
+  on a server that lists with LIST only, the frame may not notice a turn,
+  which usually leaves the file's size unchanged, until the photo changes
+  again
 * Deleting the last photo leaves the frame showing whatever was on
   screen until a photo is uploaded again, which it checks for every ten
   seconds. Without the web app running an empty album is still a fatal

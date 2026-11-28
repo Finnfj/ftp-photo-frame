@@ -23,8 +23,9 @@ use crate::{
     http::Url,
     standby::Motion,
     web::{
+        edit::{self, Crop, Edit, EditRefused},
         files::{Conflict, FtpFiles, PathRejected},
-        thumbnails::Thumbnails,
+        thumbnails::{self, Thumbnails},
     },
 };
 
@@ -119,8 +120,9 @@ impl Response {
 
     fn thumbnail(body: Vec<u8>) -> Self {
         let mut response = Self::new(200, "image/jpeg", body);
-        /* A photo never changes under a given path: an upload picks a free name rather than
-         * overwriting, so the browser may keep what it has */
+        /* The page asks with the photo's modified time in the address, and an edit, the one
+         * thing that overwrites a photo, changes it. An upload picks a free name. So what the
+         * browser kept under an address stays right, and it may keep it. */
         response.headers = vec![("Cache-Control", "private, max-age=86400".to_string())];
         response
     }
@@ -130,7 +132,7 @@ impl Response {
     /// chance to get EXIF orientation wrong.
     fn photo(body: Vec<u8>, content_type: &'static str) -> Self {
         let mut response = Self::new(200, content_type, body);
-        /* Same reasoning as a preview: the bytes behind a path do not change */
+        /* Same reasoning as a preview: the address carries the modified time */
         response.headers = vec![("Cache-Control", "private, max-age=86400".to_string())];
         response
     }
@@ -151,6 +153,9 @@ pub struct WebConfig {
     pub user: String,
     pub password: String,
     pub bind: SocketAddr,
+    /// The shape a photo has to be to fill the frame's screen, the frame's rotation allowed for:
+    /// what the editor's "fit the screen" crops to
+    pub screen: (u32, u32),
 }
 
 /// Everything a request may need
@@ -326,7 +331,7 @@ pub fn handle<T: FtpTransport>(
 }
 
 /// The routes that work on the album itself, which only an FTP album has
-const ALBUM_ROUTES: [&str; 7] = [
+const ALBUM_ROUTES: [&str; 8] = [
     "/api/list",
     "/api/thumbnail",
     "/api/photo",
@@ -334,6 +339,7 @@ const ALBUM_ROUTES: [&str; 7] = [
     "/api/delete",
     "/api/mkdir",
     "/api/rmdir",
+    "/api/edit",
 ];
 
 /// Answers a request to one of the [ALBUM_ROUTES]
@@ -376,12 +382,14 @@ fn album<T: FtpTransport>(
 
         (Some(Method::Get), "/api/thumbnail") => {
             let path = raw(url, "path");
+            /* Kept apart by the modified time the listing gave, which an edit changes */
+            let modified = parameter("modified").filter(|modified| !modified.is_empty());
             /* From the card when the album is mirrored there, from the server when it is not.
              * Reading the beginning of a local file costs nothing and cannot half-fail, where the
              * same thing over FTP needs a partial transfer -- which on this project's own server
              * means an abort that leaves the session unusable. */
             match state.thumbnails.get(
-                &path,
+                &thumbnails::key(&path, modified.as_deref()),
                 || {
                     state
                         .mirrored_head(&path, PREVIEW_HEAD_BYTES)
@@ -424,6 +432,40 @@ fn album<T: FtpTransport>(
                 Ok(()) => {
                     state.thumbnails.forget(&path);
                     Response::no_content()
+                }
+                Err(error) => failed(error),
+            }
+        }),
+
+        (Some(Method::Post), "/api/edit") => guarded(request, || {
+            let edit = match edit_of(parameter("turns").as_deref(), parameter("crop").as_deref()) {
+                Ok(edit) => edit,
+                Err(message) => return Response::error(400, &message),
+            };
+            let path = raw(url, "path");
+            let edited = match files
+                .read(&path)
+                .and_then(|photo| edit::apply(&photo, &edit))
+            {
+                Ok(edited) => Bytes::from(edited),
+                Err(error) => return failed(error),
+            };
+            match files.replace(&path, &edited) {
+                Ok(modified) => {
+                    let modified = modified.map(|at| at.to_rfc3339());
+                    state.thumbnails.forget(&path);
+                    /* Made here, from the edit itself: the mirror holds the photo as it was until
+                     * its next pass has fetched it again, and the gallery asks for the new
+                     * preview the moment this answer arrives */
+                    let key = thumbnails::key(&path, modified.as_deref());
+                    if let Err(error) =
+                        state
+                            .thumbnails
+                            .get(&key, || Ok(edited.clone()), || Ok(edited.clone()))
+                    {
+                        log::warn!("Could not make the preview of the edited photo: {error:#}");
+                    }
+                    Response::json(200, &json!({ "modified": modified }))
                 }
                 Err(error) => failed(error),
             }
@@ -512,6 +554,7 @@ fn status<T>(state: &AppState<T>, frame: FrameSnapshot) -> Response {
             &frame,
             state.frame.has_motion_sensor,
             state.files.is_some(),
+            state.config.screen,
         ),
     )
 }
@@ -525,6 +568,7 @@ fn status_json(
     frame: &FrameSnapshot,
     has_motion_sensor: bool,
     album_can_be_changed: bool,
+    (screen_width, screen_height): (u32, u32),
 ) -> serde_json::Value {
     let last_photo_shown_ago = snapshot.last_photo_shown.as_ref().map(|event| event.ago);
     json!({
@@ -586,6 +630,47 @@ fn status_json(
             "path": photo.key,
         })),
         "album_can_be_changed": album_can_be_changed,
+        /* The shape a photo has to be to fill the screen, which the editor offers to crop to */
+        "screen": { "width": screen_width, "height": screen_height },
+    })
+}
+
+/// The edit the page asked for: `turns` quarter turns clockwise, negative ones to the left, and a
+/// `crop` of `x,y,width,height` in the photo as it is shown once turned
+fn edit_of(turns: Option<&str>, crop: Option<&str>) -> Result<Edit, String> {
+    let quarter_turns = match turns.filter(|turns| !turns.is_empty()) {
+        None => 0,
+        Some(turns) => turns
+            .parse::<i64>()
+            .map_err(|_| "Turns is a whole number of quarter turns".to_string())?
+            .rem_euclid(4) as u8,
+    };
+    let crop = match crop.filter(|crop| !crop.is_empty()) {
+        None => None,
+        Some(crop) => {
+            let numbers = crop
+                .split(',')
+                .map(str::parse::<u32>)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()
+                .and_then(|numbers| <[u32; 4]>::try_from(numbers).ok());
+            let Some([x, y, width, height]) = numbers else {
+                return Err("A crop is x,y,width,height in whole pixels".to_string());
+            };
+            Some(Crop {
+                x,
+                y,
+                width,
+                height,
+            })
+        }
+    };
+    if quarter_turns == 0 && crop.is_none() {
+        return Err("There is nothing to change".to_string());
+    }
+    Ok(Edit {
+        quarter_turns,
+        crop,
     })
 }
 
@@ -713,7 +798,7 @@ fn raw(url: &Url, name: &str) -> String {
 /// Turns a failure into the status that describes it, so the page can tell the user something
 /// better than "it did not work"
 fn failed(error: anyhow::Error) -> Response {
-    if error.is::<PathRejected>() {
+    if error.is::<PathRejected>() || error.is::<EditRefused>() {
         Response::error(400, &error.to_string())
     } else if error.is::<Conflict>() {
         Response::error(409, &error.to_string())
@@ -751,6 +836,7 @@ mod tests {
             user: USER.to_string(),
             password: PASSWORD.to_string(),
             bind: "0.0.0.0:8080".parse().unwrap(),
+            screen: (1080, 1920),
         }
     }
 
@@ -886,6 +972,7 @@ mod tests {
             (Method::Post, "/api/delete?path=a.jpg"),
             (Method::Post, "/api/mkdir?path=&name=a"),
             (Method::Post, "/api/rmdir?path=a"),
+            (Method::Post, "/api/edit?path=a.jpg&turns=1"),
         ] {
             let mut without = request(method, target);
             without.authorization = None;
@@ -913,6 +1000,7 @@ mod tests {
             "/api/delete?path=a.jpg",
             "/api/mkdir?path=&name=a",
             "/api/rmdir?path=a",
+            "/api/edit?path=a.jpg&turns=1",
             "/api/frame/display-mode?mode=Off",
             "/api/frame/paused?paused=true",
             "/api/frame/next-photo",
@@ -1538,6 +1626,16 @@ mod tests {
     }
 
     #[test]
+    fn the_status_says_what_shape_fills_the_screen() {
+        let body = body(&answer(
+            &state(MockFtpTransport::new()),
+            &request(Method::Get, "/api/status"),
+        ));
+
+        assert_eq!(body["screen"], json!({ "width": 1080, "height": 1920 }));
+    }
+
+    #[test]
     fn the_status_says_whether_the_frame_has_stalled() {
         let body = body(&answer(
             &state(MockFtpTransport::new()),
@@ -1615,6 +1713,7 @@ mod tests {
             (Method::Post, "/api/delete?path=a.jpg"),
             (Method::Post, "/api/mkdir?path=&name=a"),
             (Method::Post, "/api/rmdir?path=a"),
+            (Method::Post, "/api/edit?path=a.jpg&turns=1"),
         ] {
             let mut sent = request(method, target);
             sent.announced_length = Some(0);
@@ -1723,6 +1822,219 @@ mod tests {
         assert_eq!(response.status, 200, "no server was needed");
         assert!(!response.body.is_empty());
         let _ = fs::remove_dir_all(&photos);
+    }
+
+    /* Editing a photo (ADR 0004) */
+
+    use chrono::{DateTime, TimeZone, Utc};
+    use image::{DynamicImage, GenericImageView as _};
+    use std::{
+        collections::BTreeMap,
+        sync::{
+            Mutex,
+            atomic::{AtomicI64, Ordering},
+        },
+    };
+
+    use crate::test_helpers::oriented;
+
+    /// An FTP server holding its files in memory, for the routes that change them. Every file
+    /// written gets a modified time a second later than the last.
+    #[derive(Clone)]
+    struct FakeServer {
+        files: Arc<Mutex<BTreeMap<String, StoredFile>>>,
+        clock: Arc<AtomicI64>,
+    }
+
+    /// A file's bytes and its modified time
+    type StoredFile = (Vec<u8>, DateTime<Utc>);
+
+    impl FakeServer {
+        fn holding(path: &str, bytes: &[u8]) -> Self {
+            let server = Self {
+                files: Arc::default(),
+                clock: Arc::new(AtomicI64::new(1_764_320_000)),
+            };
+            server.write(path, bytes.to_vec());
+            server
+        }
+
+        fn write(&self, path: &str, bytes: Vec<u8>) {
+            let at = self.clock.fetch_add(1, Ordering::Relaxed);
+            let at = Utc.timestamp_opt(at, 0).unwrap();
+            self.files
+                .lock()
+                .unwrap()
+                .insert(path.to_string(), (bytes, at));
+        }
+
+        fn file(&self, path: &str) -> Option<Vec<u8>> {
+            let files = self.files.lock().unwrap();
+            files.get(path).map(|(bytes, _)| bytes.clone())
+        }
+
+        fn paths(&self) -> Vec<String> {
+            self.files.lock().unwrap().keys().cloned().collect()
+        }
+
+        /// As the listing reports it, and the page hands it back
+        fn modified(&self, path: &str) -> String {
+            self.files.lock().unwrap()[path].1.to_rfc3339()
+        }
+
+        fn transport(&self) -> MockFtpTransport {
+            let mut transport = MockFtpTransport::new();
+            transport.expect_is_connected().return_const(true);
+            let server = self.clone();
+            transport.expect_retrieve().returning(move |path| {
+                server
+                    .file(path)
+                    .map(Bytes::from)
+                    .ok_or_else(|| anyhow!("550 {path}: no such file"))
+            });
+            let server = self.clone();
+            transport
+                .expect_retrieve_head()
+                .returning(move |path, max_bytes| {
+                    let mut bytes = server
+                        .file(path)
+                        .ok_or_else(|| anyhow!("550 {path}: no such file"))?;
+                    bytes.truncate(max_bytes);
+                    Ok(Bytes::from(bytes))
+                });
+            let server = self.clone();
+            transport.expect_store().returning(move |path, source| {
+                let mut bytes = vec![];
+                source.read_to_end(&mut bytes)?;
+                let stored = bytes.len() as u64;
+                server.write(path, bytes);
+                Ok(stored)
+            });
+            let server = self.clone();
+            transport.expect_rename().returning(move |from, to| {
+                let mut files = server.files.lock().unwrap();
+                let file = files
+                    .remove(from)
+                    .ok_or_else(|| anyhow!("550 {from}: no such file"))?;
+                files.insert(to.to_string(), file);
+                Ok(())
+            });
+            let server = self.clone();
+            transport.expect_list_dir().returning(move |directory| {
+                let files = server.files.lock().unwrap();
+                Ok(files
+                    .iter()
+                    .filter_map(|(path, (_, modified))| {
+                        let (parent, name) = path.rsplit_once('/')?;
+                        (parent == directory).then(|| DirEntry {
+                            modified: Some(*modified),
+                            ..DirEntry::file(name)
+                        })
+                    })
+                    .collect())
+            });
+            let server = self.clone();
+            transport.expect_delete_file().returning(move |path| {
+                server.files.lock().unwrap().remove(path);
+                Ok(())
+            });
+            transport
+        }
+    }
+
+    /// The gallery's preview of a photo, as its tile asks for it: encoded, so that the plus of
+    /// a time zone does not arrive as a space
+    fn preview(state: &AppState<MockFtpTransport>, path: &str, modified: &str) -> DynamicImage {
+        let modified =
+            percent_encoding::utf8_percent_encode(modified, percent_encoding::NON_ALPHANUMERIC);
+        let response = answer(
+            state,
+            &request(
+                Method::Get,
+                &format!("/api/thumbnail?path={path}&modified={modified}"),
+            ),
+        );
+        assert_eq!(response.status, 200);
+        crate::img::load_from_memory(&response.body).expect("a preview is a JPEG")
+    }
+
+    /// The frame shows the album from its mirror, which still holds the photo as it was until its
+    /// next pass fetches it again: the preview of the edit cannot be made from there
+    #[test]
+    fn an_edit_replaces_the_photo_under_its_own_name_and_the_gallery_shows_the_edit() {
+        let original = oriented::jpeg(Some(1));
+        let photos = a_mirror_holding("a.jpg");
+        fs::write(photos.join("a.jpg"), &original).unwrap();
+        let server = FakeServer::holding("/Photos/a.jpg", &original);
+        let state = with_mirrored(state(server.transport()), &photos);
+        let before = preview(&state, "a.jpg", &server.modified("/Photos/a.jpg"));
+        assert!(before.width() > before.height(), "the photo starts wide");
+
+        let response = answer(
+            &state,
+            &request(Method::Post, "/api/edit?path=a.jpg&turns=1"),
+        );
+
+        assert_eq!(response.status, 200, "{:?}", body(&response));
+        assert_eq!(
+            server.paths(),
+            ["/Photos/a.jpg"],
+            "replaced under its own name, with nothing left beside it"
+        );
+        assert_eq!(
+            oriented::tag_of(&server.file("/Photos/a.jpg").unwrap()),
+            image::metadata::Orientation::Rotate90,
+            "a turn alone is a change of orientation"
+        );
+        let modified = server.modified("/Photos/a.jpg");
+        assert_eq!(body(&response), json!({ "modified": modified }));
+        let after = preview(&state, "a.jpg", &modified);
+        assert!(
+            after.width() < after.height(),
+            "the gallery shows it turned"
+        );
+        let _ = fs::remove_dir_all(&photos);
+    }
+
+    #[test]
+    fn a_crop_is_sent_as_a_rectangle_in_the_photo_as_turned() {
+        let server = FakeServer::holding("/Photos/summer/a.jpg", &oriented::jpeg(Some(1)));
+
+        let response = answer(
+            &state(server.transport()),
+            &request(
+                Method::Post,
+                "/api/edit?path=summer%2Fa.jpg&turns=-1&crop=0%2C8%2C32%2C40",
+            ),
+        );
+
+        assert_eq!(response.status, 200, "{:?}", body(&response));
+        let edited =
+            crate::img::load_from_memory(&server.file("/Photos/summer/a.jpg").unwrap()).unwrap();
+        assert_eq!(edited.dimensions(), (32, 40));
+    }
+
+    #[test]
+    fn an_edit_that_cannot_be_done_leaves_the_photo_alone() {
+        for target in [
+            "/api/edit?path=a.jpg",
+            "/api/edit?path=a.jpg&turns=4",
+            "/api/edit?path=a.jpg&turns=right",
+            "/api/edit?path=a.jpg&crop=1,2,3",
+            "/api/edit?path=a.jpg&crop=a,b,c,d",
+            "/api/edit?path=a.jpg&crop=0,0,65,10",
+            "/api/edit?path=notes.txt&turns=1",
+        ] {
+            let server = FakeServer::holding("/Photos/a.jpg", &oriented::jpeg(Some(1)));
+            let before = server.modified("/Photos/a.jpg");
+
+            let response = answer(&state(server.transport()), &request(Method::Post, target));
+
+            assert_eq!(response.status, 400, "{target}");
+            assert!(body(&response)["error"].is_string(), "{target}");
+            assert_eq!(server.paths(), ["/Photos/a.jpg"], "{target}");
+            assert_eq!(server.modified("/Photos/a.jpg"), before, "{target}");
+        }
     }
 
     /// A photo the mirror has not got yet still has to get a preview, the old way.
