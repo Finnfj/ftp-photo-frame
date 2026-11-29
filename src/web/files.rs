@@ -607,9 +607,10 @@ mod tests {
     use chrono::TimeZone;
     use mockall::predicate::eq;
 
-    use crate::ftp::{Credentials, DirEntry, FtpAddress, MockFtpTransport};
-
-    const ROOT: &str = "/Photos";
+    use crate::{
+        ftp::{DirEntry, MockFtpTransport},
+        web::test_state::{self, ROOT},
+    };
 
     /* resolve */
 
@@ -831,22 +832,7 @@ mod tests {
     /* FtpFiles */
 
     fn files(transport: MockFtpTransport) -> FtpFiles<MockFtpTransport> {
-        FtpFiles::new(
-            FtpSession {
-                address: FtpAddress {
-                    host: "fake.ftp.addr".to_string(),
-                    port: 21,
-                    tls: false,
-                },
-                credentials: Credentials {
-                    user: "joe".to_string(),
-                    password: "hunter2".to_string(),
-                },
-                root: ROOT.to_string(),
-            },
-            transport,
-            AlbumChanges::default(),
-        )
+        test_state::files(transport, AlbumChanges::default())
     }
 
     /// Whether the mirror, looking now, would list the album because of a change made here

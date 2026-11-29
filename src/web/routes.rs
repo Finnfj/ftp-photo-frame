@@ -851,49 +851,14 @@ mod tests {
     use mockall::predicate::eq;
 
     use crate::{
-        album_changes::AlbumChanges,
-        frame_state::{
-            Command, Commands, Control, CurrentPhoto, DisplayMode, FrameState, Setting, Settings,
-        },
-        ftp::{Credentials, DirEntry, FtpAddress, FtpSession, MockFtpTransport},
+        frame_state::{Command, CurrentPhoto, DisplayMode, Setting},
+        ftp::{DirEntry, MockFtpTransport},
+        web::test_state::{PASSWORD, USER, config, state},
     };
 
-    const USER: &str = "frame";
-    const PASSWORD: &str = "hunter2hunter2";
     const HOST: &str = "192.168.1.50:8080";
 
-    fn config() -> WebConfig {
-        WebConfig {
-            user: USER.to_string(),
-            password: PASSWORD.to_string(),
-            bind: "0.0.0.0:8080".parse().unwrap(),
-            screen: (1080, 1920),
-        }
-    }
-
-    const SETTINGS: Settings = Settings {
-        motion_hold: Duration::ZERO,
-        standby_timeout: Duration::from_secs(300),
-        photo_change_interval: Duration::from_secs(30),
-    };
-
-    /// The frame the way `src/lib.rs` hands it over, and the slideshow loop's end of its commands
-    fn frame(has_motion_sensor: bool) -> (Control, std::sync::mpsc::Receiver<Command>) {
-        let commands = Commands::new();
-        let control = Control {
-            state: Arc::new(FrameState::new(SETTINGS)),
-            commands: commands.sender(),
-            has_motion_sensor,
-        };
-        (control, commands.into_receiver())
-    }
-
-    /// An FTP album on a frame without a motion sensor. The commands sent go nowhere; a test that
-    /// looks at them uses [with_frame].
-    fn state(transport: MockFtpTransport) -> AppState<MockFtpTransport> {
-        with_frame(transport, false).0
-    }
-
+    /// An FTP album, and the slideshow loop's end of the commands sent to the frame
     fn with_frame(
         transport: MockFtpTransport,
         has_motion_sensor: bool,
@@ -901,31 +866,14 @@ mod tests {
         AppState<MockFtpTransport>,
         std::sync::mpsc::Receiver<Command>,
     ) {
-        let (control, commands) = frame(has_motion_sensor);
-        let state = AppState {
-            config: config(),
-            files: Some(FtpFiles::new(
-                FtpSession {
-                    address: FtpAddress {
-                        host: "fake.ftp.addr".to_string(),
-                        port: 21,
-                        tls: false,
-                    },
-                    credentials: Credentials {
-                        user: "joe".to_string(),
-                        password: "secret".to_string(),
-                    },
-                    root: "/Photos".to_string(),
-                },
-                transport,
-                AlbumChanges::default(),
-            )),
-            thumbnails: Thumbnails::new(1024 * 1024),
-            diagnostics: Arc::new(Diagnostics::new()),
-            mirror: None,
-            frame: control,
-        };
-        (state, commands)
+        let (frame, commands) = crate::web::test_state::frame(has_motion_sensor);
+        (
+            AppState {
+                frame,
+                ..state(transport)
+            },
+            commands,
+        )
     }
 
     /// A Synology or Immich album, which the web app can only show the frame of
