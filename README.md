@@ -241,9 +241,11 @@ and never ended is visible as an unpaired line.
   the page then reports what the server said
 * Only empty folders can be deleted, and never the folder the share
   link points at
-* Previews are rendered on the frame. The first visit to a large folder
-  is slow, as every photo has to be downloaded once, and they are
-  rendered again after a restart
+* Previews are rendered on the frame, from its own copy of the album.
+  The first visit to a large folder is slow, as every preview has to be
+  made once, and a photo the frame has not copied yet, or has not yet
+  copied since it changed, is downloaded for its preview. Previews are
+  kept in `~/.cache/syno-photo-frame/thumbnails` and survive a restart
 * A photo deleted while it is on screen stays there until the next one
   is due. The rest of the round is rebuilt immediately, so it does not
   come round again
@@ -622,8 +624,8 @@ The device is named after the machine's host name; `--mqtt-device-id`
 picks another ID, and `--mqtt-discovery-prefix` is there for a Home
 Assistant that does not use the default `homeassistant`. The connection
 is plain MQTT without TLS. The frame keeps running when the broker is
-away and reconnects by itself; the web app's status page shows what the
-connection is doing.
+away and reconnects by itself; the web app's **Frame** tab shows what the
+connection is doing, under what the frame is doing.
 
 ### Start from a Random Photo and in Random Order
 
