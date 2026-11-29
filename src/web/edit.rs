@@ -8,7 +8,7 @@
 use std::fmt::{self, Formatter};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
-use image::{DynamicImage, ImageFormat};
+use image::{DynamicImage, ImageFormat, metadata::Orientation};
 
 use crate::img;
 
@@ -84,13 +84,9 @@ const JPEG_QUALITY: u8 = 92;
 /// The photo decoded the way up it is shown, turned, and cropped
 fn upright_edited(photo: &[u8], quarter_turns: u8, crop: Option<Crop>) -> Result<DynamicImage> {
     /* Decoding applies the photo's orientation, once; see CODING_STANDARDS.md */
-    let image = img::load_from_memory(photo)?;
-    let image = match quarter_turns {
-        1 => image.rotate90(),
-        2 => image.rotate180(),
-        3 => image.rotate270(),
-        _ => image,
-    };
+    let mut image = img::load_from_memory(photo)?;
+    /* Pixels that are already upright, turned the way an orientation would turn them */
+    image.apply_orientation(turned_orientation(Orientation::NoTransforms, quarter_turns));
     let Some(Crop {
         x,
         y,
@@ -116,21 +112,19 @@ fn upright_edited(photo: &[u8], quarter_turns: u8, crop: Option<Crop>) -> Result
 /// The orientation a photo has once what it shows is turned `quarter_turns` clockwise.
 ///
 /// Each orientation is a mirror image or not, followed by a number of clockwise quarter turns, and
-/// turning the result adds to those. The table is the EXIF specification's: 5 is mirrored and
-/// turned three times, 7 mirrored and turned once.
-fn turned_orientation(orientation: u16, quarter_turns: u8) -> u16 {
-    const BY_TURNS: [[u16; 4]; 2] = [[1, 6, 3, 8], [2, 7, 4, 5]];
-    let (mirrored, turns) = match orientation {
-        2 => (1, 0),
-        3 => (0, 2),
-        4 => (1, 2),
-        5 => (1, 3),
-        6 => (0, 1),
-        7 => (1, 1),
-        8 => (0, 3),
-        /* 1, and anything a file claims that is not an orientation */
-        _ => (0, 0),
-    };
+/// turning the result adds to those. The table is the EXIF specification's, row by row: not
+/// mirrored, then mirrored, each by its clockwise quarter turns. Mirrored and turned three times
+/// is the tag's 5, mirrored and turned once its 7.
+fn turned_orientation(orientation: Orientation, quarter_turns: u8) -> Orientation {
+    use Orientation::*;
+    const BY_TURNS: [[Orientation; 4]; 2] = [
+        [NoTransforms, Rotate90, Rotate180, Rotate270],
+        [FlipHorizontal, Rotate270FlipH, FlipVertical, Rotate90FlipH],
+    ];
+    let (mirrored, turns) = (0..2)
+        .flat_map(|mirrored| (0..4).map(move |turns| (mirrored, turns)))
+        .find(|&(mirrored, turns)| BY_TURNS[mirrored][turns] == orientation)
+        .expect("every orientation is in the table");
     BY_TURNS[mirrored][(turns + usize::from(quarter_turns)) % 4]
 }
 
@@ -158,7 +152,8 @@ mod jpeg {
         let segments = segments(photo)?;
         match segments.iter().find_map(|segment| exif(photo, segment)) {
             Some((segment, tiff)) => {
-                let orientation = super::tiff::orientation(tiff)?.unwrap_or(1);
+                let orientation =
+                    super::tiff::orientation(tiff)?.unwrap_or(Orientation::NoTransforms);
                 let tiff = super::tiff::with_orientation(
                     tiff,
                     turned_orientation(orientation, quarter_turns),
@@ -176,7 +171,10 @@ mod jpeg {
                     .first()
                     .filter(|segment| segment.marker == APP0)
                     .map_or(2, |segment| segment.end);
-                let tiff = super::tiff::holding_orientation(turned_orientation(1, quarter_turns));
+                let tiff = super::tiff::holding_orientation(turned_orientation(
+                    Orientation::NoTransforms,
+                    quarter_turns,
+                ));
                 Ok([&photo[..at], &app1(&tiff)?, &photo[at..]].concat())
             }
         }
@@ -387,12 +385,15 @@ mod tiff {
         }
     }
 
-    /// The orientation the block records, or [None] when it records none
-    pub(super) fn orientation(tiff: &[u8]) -> Result<Option<u16>> {
+    /// The orientation the block records, or [None] when it records none, or a value that is not
+    /// an orientation
+    pub(super) fn orientation(tiff: &[u8]) -> Result<Option<Orientation>> {
         let tiff = Tiff::parse(tiff)?;
         match tiff.find(tiff.ifd0()?, ORIENTATION)? {
             Some(entry) if entry.kind == SHORT && entry.count == 1 => {
-                Ok(Some(tiff.u16(entry.at + 8)?))
+                Ok(u8::try_from(tiff.u16(entry.at + 8)?)
+                    .ok()
+                    .and_then(Orientation::from_exif))
             }
             _ => Ok(None),
         }
@@ -402,7 +403,8 @@ mod tiff {
     ///
     /// A block that records no orientation gets a copy of its first IFD with the tag added,
     /// appended at the end, because growing the IFD where it is would move everything behind it.
-    pub(super) fn with_orientation(tiff: &[u8], orientation: u16) -> Result<Vec<u8>> {
+    pub(super) fn with_orientation(tiff: &[u8], orientation: Orientation) -> Result<Vec<u8>> {
+        let orientation = u16::from(orientation.to_exif());
         let mut tiff = Tiff::parse(tiff)?;
         let ifd0 = tiff.ifd0()?;
         if let Some(entry) = tiff.find(ifd0, ORIENTATION)? {
@@ -451,7 +453,8 @@ mod tiff {
         let ifd0 = tiff.ifd0()?;
         /* A block with no orientation already says upright */
         if let Some(entry) = tiff.find(ifd0, ORIENTATION)? {
-            tiff.put_short_entry(entry.at, ORIENTATION, 1);
+            let upright = u16::from(Orientation::NoTransforms.to_exif());
+            tiff.put_short_entry(entry.at, ORIENTATION, upright);
         }
 
         if let Some(exif) = tiff.find(ifd0, EXIF_IFD)? {
@@ -493,7 +496,8 @@ mod tiff {
     }
 
     /// A block recording nothing but an orientation, for a photo that had none
-    pub(super) fn holding_orientation(orientation: u16) -> Vec<u8> {
+    pub(super) fn holding_orientation(orientation: Orientation) -> Vec<u8> {
+        let orientation = u16::from(orientation.to_exif());
         let mut tiff = Tiff {
             bytes: b"MM\x00\x2a".to_vec(),
             big_endian: true,
