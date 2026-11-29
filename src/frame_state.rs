@@ -84,12 +84,21 @@ impl Setting {
         }
     }
 
-    /// Its name wherever a remote control names it: in MQTT topics and in the web app
+    /// How a remote control refers to it: in MQTT topics and in the web app's requests
     pub const fn key(self) -> &'static str {
         match self {
             Setting::MotionHold => "motion_hold",
             Setting::StandbyTimeout => "standby_timeout",
             Setting::PhotoChangeInterval => "interval",
+        }
+    }
+
+    /// What it is called where a person reads it: in Home Assistant and on the web app's page
+    pub const fn name(self) -> &'static str {
+        match self {
+            Setting::MotionHold => "Hold time",
+            Setting::StandbyTimeout => "Standby timeout",
+            Setting::PhotoChangeInterval => "Interval",
         }
     }
 

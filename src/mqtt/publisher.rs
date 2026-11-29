@@ -117,16 +117,6 @@ const CURRENT_PHOTO_IMAGE: &str = "current_photo_image";
 /// Home Assistant keeps no more than this many characters of a state
 const LONGEST_STATE: usize = 255;
 
-/// A setting's name in topics and in Home Assistant
-const fn setting_control(setting: Setting) -> (&'static str, &'static str) {
-    let name = match setting {
-        Setting::MotionHold => "Hold time",
-        Setting::StandbyTimeout => "Standby timeout",
-        Setting::PhotoChangeInterval => "Interval",
-    };
-    (setting.key(), name)
-}
-
 /// What was last sent, so that states are only published when they change
 #[derive(Debug, Default)]
 struct Published {
@@ -208,13 +198,13 @@ impl Publisher {
 
         if let Some(setting) = self
             .settings_offered()
-            .find(|setting| setting_control(*setting).0 == control)
+            .find(|setting| setting.key() == control)
         {
             let Some(value) = setting.seconds_from(payload) else {
                 log::warn!("Ignoring {payload:?} for {control}: not a whole number in range");
                 return None;
             };
-            let name = setting_control(setting).1;
+            let name = setting.name();
             let command_line = self.command_line.get(setting).as_secs();
             if retained {
                 log::info!(
@@ -347,7 +337,7 @@ impl Publisher {
             let value = frame.settings.get(setting);
             if before.map(|before| before.get(setting)) != Some(value) {
                 messages.push(Message::retained(
-                    &self.topics.state(setting_control(setting).0),
+                    &self.topics.state(setting.key()),
                     value.as_secs().to_string(),
                 ));
             }
@@ -511,7 +501,7 @@ impl Publisher {
             "command_topic": self.topics.command(NEXT_PHOTO),
         });
         for setting in self.settings_offered() {
-            let (control, name) = setting_control(setting);
+            let (control, name) = (setting.key(), setting.name());
             let range = setting.seconds();
             components[control] = json!({
                 "p": "number",

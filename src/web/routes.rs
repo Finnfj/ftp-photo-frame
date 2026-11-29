@@ -684,12 +684,14 @@ fn status_json<T>(state: &AppState<T>, frame: &FrameSnapshot) -> serde_json::Val
         "display_mode": frame.display_mode.name(),
         "paused": frame.paused,
         "stalled": frame.is_stalled(Instant::now(), last_photo_shown_ago),
-        /* What the page may change, with the ranges it may change them in. The motion sensor's
-         * settings only with a motion sensor, as in Home Assistant. */
+        /* What the page may change, by the names Home Assistant gives them and with the ranges it
+         * may change them in. The motion sensor's settings only with a motion sensor, as in Home
+         * Assistant. */
         "settings": Setting::offered(has_motion_sensor)
             .map(|setting| {
                 let range = setting.seconds();
                 (setting.key().to_string(), json!({
+                    "name": setting.name(),
                     "seconds": frame.settings.get(setting).as_secs(),
                     "min": range.start(),
                     "max": range.end(),
@@ -1599,7 +1601,7 @@ mod tests {
 
         assert_eq!(
             body["settings"],
-            json!({ "interval": { "seconds": 30, "min": 5, "max": 3600 } })
+            json!({ "interval": { "name": "Interval", "seconds": 30, "min": 5, "max": 3600 } })
         );
     }
 

@@ -978,12 +978,12 @@
     return `${(bytes / 1024 / 1024 / 1024).toFixed(1)} GB`;
   }
 
-  /* The settings by the names Home Assistant gives them. The frame says which it offers and in
-   * what range: the motion sensor's only with a motion sensor. */
-  const SETTINGS = {
-    interval: ['Interval', 'How long each photo is shown'],
-    standby_timeout: ['Standby timeout', 'How long nobody has to be seen before the display goes to standby'],
-    motion_hold: ['Hold time', 'How long motion stays on after the last movement'],
+  /* What each setting is for. The frame says which it offers, what each is called and in what
+   * range: the motion sensor's only with a motion sensor. */
+  const SETTING_HINTS = {
+    interval: 'How long each photo is shown',
+    standby_timeout: 'How long nobody has to be seen before the display goes to standby',
+    motion_hold: 'How long motion stays on after the last movement',
   };
 
   function renderOnScreen(status) {
@@ -1028,11 +1028,10 @@
   }
 
   function settingRow(key, setting) {
-    const [name, hint] = SETTINGS[key] || [key, ''];
     const id = `setting-${key}`;
     const label = document.createElement('label');
     label.htmlFor = id;
-    label.textContent = name;
+    label.textContent = setting.name;
     const input = document.createElement('input');
     input.id = id;
     input.type = 'number';
@@ -1040,13 +1039,14 @@
     input.min = setting.min;
     input.max = setting.max;
     input.step = 1;
-    input.onchange = () => changeSetting(key, input);
+    input.onchange = () => changeSetting(key, setting.name, input);
     const field = document.createElement('span');
     field.className = 'field';
     field.append(input, 's');
     const description = document.createElement('p');
     description.className = 'hint';
-    description.textContent = `${hint}, ${setting.min} to ${setting.max} seconds`;
+    const range = `${setting.min} to ${setting.max} seconds`;
+    description.textContent = SETTING_HINTS[key] ? `${SETTING_HINTS[key]}, ${range}` : range;
 
     const row = document.createElement('div');
     row.className = 'setting';
@@ -1092,10 +1092,10 @@
     }
   }
 
-  function changeSetting(key, input) {
+  function changeSetting(key, name, input) {
     const seconds = Number(input.value);
     if (!Number.isInteger(seconds) || seconds < Number(input.min) || seconds > Number(input.max)) {
-      showError(new Error(`${SETTINGS[key][0]} is a whole number of seconds from ${input.min} to ${input.max}`));
+      showError(new Error(`${name} is a whole number of seconds from ${input.min} to ${input.max}`));
       if (lastStatus) input.value = lastStatus.settings[key].seconds;
       return;
     }
