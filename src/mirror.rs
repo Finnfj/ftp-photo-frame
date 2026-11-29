@@ -30,11 +30,11 @@ use mock_instant::thread_local::{Instant, MockClock};
 use std::time::Instant;
 
 use crate::{
+    album_changes::AlbumChanges,
     api_client::{ApiClient, LoginError, PhotoFacts, PhotoNotFound, SortBy},
     cli::SourceSize,
     diagnostics::{Diagnostics, MirrorReport},
     metadata::{Location, Metadata},
-    refresh::Refresh,
 };
 
 /// Characters that cannot be part of a file name, or that would make the escaping ambiguous. The
@@ -381,7 +381,7 @@ pub struct Mirror<A: ApiClient> {
     diagnostics: Option<std::sync::Arc<Diagnostics>>,
     /// Changes made through the web app, which are listed ahead of the schedule. [None] when the
     /// web app is not running, as nothing else changes the album from this side.
-    refresh: Option<Refresh>,
+    album_changes: Option<AlbumChanges>,
     state: Mutex<State<A::Photo>>,
 }
 
@@ -400,7 +400,7 @@ impl<A: ApiClient> Mirror<A> {
         fs::create_dir_all(&renders)
             .with_context(|| format!("Could not make {}", renders.display()))?;
         sweep_temporary_files(&renders);
-        let index_file = directory.join("index.json");
+        let index_file = directory.join(INDEX_FILE);
 
         sweep_temporary_files(&photos);
         let index = read_index(&index_file).unwrap_or_else(|error| {
@@ -435,7 +435,7 @@ impl<A: ApiClient> Mirror<A> {
             cap,
             clock: trusted_now,
             diagnostics: None,
-            refresh: None,
+            album_changes: None,
             state: Mutex::new(State {
                 index,
                 listing: Vec::new(),
@@ -464,9 +464,9 @@ impl<A: ApiClient> Mirror<A> {
     }
 
     /// Lists the album as soon as the web app has changed it, and tells the slideshow once the
-    /// change is mirrored. See [Refresh].
-    pub fn with_refresh(mut self, refresh: Option<Refresh>) -> Self {
-        self.refresh = refresh;
+    /// change is mirrored. See [AlbumChanges].
+    pub fn with_album_changes(mut self, album_changes: Option<AlbumChanges>) -> Self {
+        self.album_changes = album_changes;
         self
     }
 
@@ -593,9 +593,9 @@ impl<A: ApiClient> Mirror<A> {
     /// or not the listing then succeeds, so a server that does fail it is left alone as usual
     /// rather than asked again on every call.
     fn change_wants_listing(&self) -> bool {
-        self.refresh
+        self.album_changes
             .as_ref()
-            .is_some_and(|refresh| refresh.take_listing(self.policy.quiet_after_change))
+            .is_some_and(|album_changes| album_changes.take_pass(self.policy.quiet_after_change))
     }
 
     fn listing_is_due(&self) -> bool {
@@ -790,7 +790,7 @@ impl<A: ApiClient> Mirror<A> {
     /// Nor is the slideshow kept waiting on a server that has stopped answering mid-pass, or on a
     /// card that is full: what did arrive is worth showing now.
     fn announce_a_mirrored_change(&self) {
-        let Some(refresh) = &self.refresh else {
+        let Some(album_changes) = &self.album_changes else {
             return;
         };
         let stuck = {
@@ -802,7 +802,7 @@ impl<A: ApiClient> Mirror<A> {
         };
         if stuck || self.next_to_fetch().is_none() {
             self.lock().change_to_announce = false;
-            refresh.mirrored();
+            album_changes.mirrored();
         }
     }
 
@@ -1151,26 +1151,36 @@ impl<A: ApiClient> ApiClient for Mirror<A> {
     }
 }
 
-/// The file a mirrored photo lives in, for anything outside the mirror that would rather read
-/// the album from the card than from the server.
-///
-/// Free function rather than a method because the web app needs it while the mirror itself is
-/// owned by the photo fetcher, and because it is the one piece of the layout worth sharing: the
-/// name is the photo's own path, escaped.
-pub fn mirrored_photo(photos: &Path, key: &str) -> Option<PathBuf> {
+/// The file a mirrored photo lives in. The name is the photo's own path, escaped.
+fn mirrored_photo(photos: &Path, key: &str) -> Option<PathBuf> {
     let name = percent_encoding::utf8_percent_encode(key, ESCAPED_IN_FILE_NAMES).to_string();
     (name.len() <= LONGEST_FILE_NAME).then(|| photos.join(name))
 }
 
-/// Where a mirrored album's files are, for anything outside the mirror that would rather read
-/// the album from the card than from the server.
+/// What the mirror's index is kept in, beside the photos and their renderings
+const INDEX_FILE: &str = "index.json";
+
+/// A mirrored album as it lies on the card, for anything outside the mirror that would rather read
+/// the album from there than from the server.
 ///
 /// The web app is the one such thing: it makes the gallery's previews from these, which is what
-/// lets the gallery work while the server is away.
+/// lets the gallery work while the server is away. It is apart from [Mirror] because the mirror
+/// itself is owned by the photo fetcher.
 #[derive(Clone, Debug)]
 pub struct Album {
-    pub photos: PathBuf,
-    pub renders: PathBuf,
+    photos: PathBuf,
+    renders: PathBuf,
+    index: PathBuf,
+}
+
+/// The mirror's copy of one photo
+#[derive(Clone, Debug)]
+pub struct MirroredCopy {
+    /// The backend's change signal for the version held, as [PhotoFacts] has it
+    pub fingerprint: Option<String>,
+    pub photo: PathBuf,
+    /// The screen-sized copy, when there is one made from the version held
+    pub rendering: Option<PathBuf>,
 }
 
 impl Album {
@@ -1178,7 +1188,62 @@ impl Album {
         Self {
             photos: mirror_directory.join("photos"),
             renders: mirror_directory.join("renders"),
+            index: mirror_directory.join(INDEX_FILE),
         }
+    }
+
+    /// The copy of the photo `key` the mirror holds, or [None] when it holds none.
+    ///
+    /// Read from the index on the card, which the mirror saves at the end of a pass, after the
+    /// photos it describes: it can be behind the files, never ahead of them. A photo replaced in
+    /// the pass still under way reads as the version before, and asked for as the new one, does
+    /// not match.
+    pub fn copy_of(&self, key: &str) -> Option<MirroredCopy> {
+        let index = read_index(&self.index).ok()?;
+        let entry = index.entries.get(key).filter(|entry| entry.bytes > 0)?;
+        Some(MirroredCopy {
+            fingerprint: entry.fingerprint.clone(),
+            photo: mirrored_photo(&self.photos, key)?,
+            rendering: entry
+                .render
+                .as_ref()
+                .and_then(|_| mirrored_photo(&self.renders, key)),
+        })
+    }
+}
+
+/// Builds an album on the card the way a pass leaves one, for tests outside the mirror that read
+/// it, without the index's format leaving this module
+#[cfg(test)]
+impl Album {
+    /// Holds each of `photos`, given as its key, its fingerprint and its bytes
+    pub fn holding(directory: &Path, photos: &[(&str, Option<&str>, &[u8])]) -> Self {
+        let album = Self::in_directory(directory);
+        fs::create_dir_all(&album.photos).unwrap();
+        fs::create_dir_all(&album.renders).unwrap();
+        let mut index = Index::default();
+        for (key, fingerprint, bytes) in photos {
+            fs::write(mirrored_photo(&album.photos, key).unwrap(), bytes).unwrap();
+            index.entries.insert(
+                key.to_string(),
+                Entry {
+                    fingerprint: fingerprint.map(str::to_string),
+                    bytes: bytes.len() as u64,
+                    ..Entry::default()
+                },
+            );
+        }
+        fs::write(&album.index, serde_json::to_vec(&index).unwrap()).unwrap();
+        album
+    }
+
+    /// With a screen-sized copy of `key`, made from the version held
+    pub fn with_rendering(self, key: &str, bytes: &[u8]) -> Self {
+        let mut index = read_index(&self.index).unwrap();
+        index.entries.get_mut(key).unwrap().render = Some("for this screen".to_string());
+        fs::write(mirrored_photo(&self.renders, key).unwrap(), bytes).unwrap();
+        fs::write(&self.index, serde_json::to_vec(&index).unwrap()).unwrap();
+        self
     }
 }
 
@@ -1497,10 +1562,10 @@ mod tests {
     fn open_with_web_app(
         inner: FakeApiClient,
         directory: &Path,
-    ) -> (Mirror<FakeApiClient>, Refresh) {
-        let refresh = Refresh::default();
-        let mirror = open(inner, directory).with_refresh(Some(refresh.clone()));
-        (mirror, refresh)
+    ) -> (Mirror<FakeApiClient>, AlbumChanges) {
+        let album_changes = AlbumChanges::default();
+        let mirror = open(inner, directory).with_album_changes(Some(album_changes.clone()));
+        (mirror, album_changes)
     }
 
     /// Lets the web app's spell of changes end, so that the mirror is free to list them
@@ -1513,12 +1578,12 @@ mod tests {
     #[test]
     fn a_photo_uploaded_through_the_web_app_is_mirrored_ahead_of_the_schedule() {
         let directory = temporary_directory("uploaded");
-        let (mirror, refresh) =
+        let (mirror, album_changes) =
             open_with_web_app(FakeApiClient::with_album(&["a.jpg"]), &directory);
         mirror_everything(&mirror);
 
         mirror.inner.set_album(&["a.jpg", "uploaded.jpg"]);
-        refresh.change().made();
+        album_changes.change().made();
         let_the_web_app_settle();
         let photos = mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
 
@@ -1531,7 +1596,7 @@ mod tests {
     #[test]
     fn a_burst_of_uploads_is_listed_once() {
         let directory = temporary_directory("burst");
-        let (mirror, refresh) =
+        let (mirror, album_changes) =
             open_with_web_app(FakeApiClient::with_album(&["a.jpg"]), &directory);
         mirror_everything(&mirror);
         let before = mirror.inner.listings();
@@ -1539,7 +1604,7 @@ mod tests {
         let quiet = Policy::default().quiet_after_change;
         let batch = ["one.jpg", "two.jpg", "three.jpg"];
         for uploaded in 1..=batch.len() {
-            let upload = refresh.change();
+            let upload = album_changes.change();
             MockClock::advance(quiet / 2);
             mirror
                 .inner
@@ -1574,7 +1639,7 @@ mod tests {
     #[test]
     fn the_slideshow_hears_of_an_upload_only_once_it_is_mirrored() {
         let directory = temporary_directory("announced");
-        let refresh = Refresh::default();
+        let album_changes = AlbumChanges::default();
         let policy = Policy {
             /* Idle work then lists and has no time left to download anything in */
             idle_slice: Duration::ZERO,
@@ -1583,21 +1648,24 @@ mod tests {
         let mirror = Mirror::open(FakeApiClient::with_album(&["a.jpg"]), &directory, policy)
             .unwrap()
             .with_clock(a_known_monday)
-            .with_refresh(Some(refresh.clone()));
+            .with_album_changes(Some(album_changes.clone()));
         mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
 
         mirror.inner.set_album(&["a.jpg", "uploaded.jpg"]);
-        refresh.change().made();
+        album_changes.change().made();
         let_the_web_app_settle();
         mirror.work_while_idle();
-        let told_while_downloading = refresh.take();
+        let told_while_downloading = album_changes.take_rebuild();
         mirror.get_photo_metadata(SortBy::TakenTime).unwrap();
 
         assert!(
             !told_while_downloading,
             "the upload is listed but not here yet"
         );
-        assert!(refresh.take(), "and once it is here, the slideshow is told");
+        assert!(
+            album_changes.take_rebuild(),
+            "and once it is here, the slideshow is told"
+        );
         let _ = fs::remove_dir_all(&directory);
     }
 
@@ -1608,18 +1676,21 @@ mod tests {
     #[test]
     fn a_photo_deleted_through_the_web_app_stops_being_shown_after_the_listing() {
         let directory = temporary_directory("deleted");
-        let (mirror, refresh) = open_with_web_app(
+        let (mirror, album_changes) = open_with_web_app(
             FakeApiClient::with_album(&["a.jpg", "b.jpg", "c.jpg", "deleted.jpg"]),
             &directory,
         );
         mirror_everything(&mirror);
 
         mirror.inner.set_album(&["a.jpg", "b.jpg", "c.jpg"]);
-        refresh.change().made();
+        album_changes.change().made();
         let_the_web_app_settle();
         while mirror.work_while_idle() {}
 
-        assert!(refresh.take(), "the slideshow has to rebuild its sequence");
+        assert!(
+            album_changes.take_rebuild(),
+            "the slideshow has to rebuild its sequence"
+        );
         assert_eq!(
             keys(&mirror.get_photo_metadata(SortBy::TakenTime).unwrap()),
             vec!["a.jpg", "b.jpg", "c.jpg"],
@@ -1637,7 +1708,7 @@ mod tests {
     #[test]
     fn a_photo_uploaded_through_the_web_app_joins_the_current_round() {
         let directory = temporary_directory("joins-round");
-        let (mirror, refresh) = open_with_web_app(
+        let (mirror, album_changes) = open_with_web_app(
             FakeApiClient::with_album(&["a.jpg", "b.jpg", "c.jpg"]),
             &directory,
         );
@@ -1652,11 +1723,11 @@ mod tests {
             chrono::Locale::POSIX,
             None,
         )
-        .with_refresh(Some(refresh.clone()));
+        .with_album_changes(Some(album_changes.clone()));
         assert_eq!(slideshow.get_next_photo().unwrap().key, "a.jpg");
 
         /* Uploaded through the web app while a.jpg is on screen */
-        refresh.change().made();
+        album_changes.change().made();
         let_the_web_app_settle();
         while slideshow.work_while_idle() {}
         let mut shown = || slideshow.get_next_photo().unwrap().key;

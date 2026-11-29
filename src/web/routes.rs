@@ -17,10 +17,12 @@ use serde_json::json;
 use subtle::ConstantTimeEq;
 
 use crate::{
-    diagnostics::{Diagnostics, Snapshot},
+    api_client::ftp_client,
+    diagnostics::Diagnostics,
     frame_state::{Command, Control, DisplayMode, Setting, Snapshot as FrameSnapshot},
     ftp::FtpTransport,
     http::Url,
+    mirror::MirroredCopy,
     standby::Motion,
     web::{
         edit::{self, Crop, Edit, EditRefused},
@@ -176,34 +178,50 @@ pub struct AppState<T> {
 }
 
 impl<T> AppState<T> {
-    /// The first `max_bytes` of a mirrored photo, where the album is on the card.
-    fn mirrored_head(&self, path: &str, max_bytes: usize) -> Option<Bytes> {
-        use std::io::Read as _;
-        let file = crate::mirror::mirrored_photo(&self.mirror.as_ref()?.photos, path)?;
-        let mut head = Vec::new();
-        std::fs::File::open(file)
-            .ok()?
-            .take(max_bytes as u64)
-            .read_to_end(&mut head)
-            .ok()?;
-        (!head.is_empty()).then(|| Bytes::from(head))
-    }
-
-    /// The whole photo to make a preview from: the screen-sized copy where there is one,
-    /// otherwise the original.
+    /// The mirror's copy of a photo, where the album is on the card and the copy is of the
+    /// version the page asked for: the one listed as `modified`. `key` is the photo's path as the
+    /// album has it; see [FtpFiles::album_key].
     ///
-    /// Only reached for photos with no preview embedded in them, which on this album is about two
-    /// in five -- and those are exactly the ones that used to cost a full download and a full
-    /// decode. The screen-sized copy is already a quarter of the pixels.
-    fn mirrored_whole(&self, path: &str) -> Option<Bytes> {
-        let album = self.mirror.as_ref()?;
-        let from = |directory: &std::path::Path| -> Option<Bytes> {
-            let file = crate::mirror::mirrored_photo(directory, path)?;
-            let bytes = std::fs::read(file).ok()?;
-            (!bytes.is_empty()).then(|| Bytes::from(bytes))
-        };
-        from(&album.renders).or_else(|| from(&album.photos))
+    /// After an edit, or a change made on the server, the mirror holds the photo as it was until
+    /// its next pass. A preview made from that copy would be kept as the new version's for good.
+    /// Without a modified time there is no version to tell apart, and the copy is all there is.
+    fn mirrored_copy(&self, key: &str, modified: Option<&str>) -> Option<MirroredCopy> {
+        let copy = self.mirror.as_ref()?.copy_of(key)?;
+        let current = modified.is_none_or(|modified| {
+            copy.fingerprint
+                .as_deref()
+                .is_some_and(|fingerprint| ftp_client::is_fingerprint_of(fingerprint, modified))
+        });
+        current.then_some(copy)
     }
+}
+
+/// The first `max_bytes` of a mirrored photo
+fn head_of(copy: &MirroredCopy, max_bytes: usize) -> Option<Bytes> {
+    let mut head = Vec::new();
+    std::fs::File::open(&copy.photo)
+        .ok()?
+        .take(max_bytes as u64)
+        .read_to_end(&mut head)
+        .ok()?;
+    (!head.is_empty()).then(|| Bytes::from(head))
+}
+
+/// The whole photo to make a preview from: the screen-sized copy where there is one, otherwise the
+/// original.
+///
+/// Only reached for photos with no preview embedded in them, which on this album is about two in
+/// five -- and those are exactly the ones that used to cost a full download and a full decode. The
+/// screen-sized copy is already a quarter of the pixels.
+fn whole_of(copy: &MirroredCopy) -> Option<Bytes> {
+    let from = |file: &std::path::Path| -> Option<Bytes> {
+        let bytes = std::fs::read(file).ok()?;
+        (!bytes.is_empty()).then(|| Bytes::from(bytes))
+    };
+    copy.rendering
+        .as_deref()
+        .and_then(from)
+        .or_else(|| from(&copy.photo))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -239,17 +257,31 @@ pub fn handle<T: FtpTransport>(
             .map(|(_, value)| value.into_owned())
     };
 
-    match (request.method, url.path()) {
-        (Some(Method::Get), "/") => Response::page(INDEX_HTML),
+    let Some((verb, route)) = route_of(url.path()) else {
+        return Response::error(404, "No such address");
+    };
+    if request.method != Some(verb) {
+        /* A known route reached with the wrong verb, which for the mutating ones is what an <img>
+         * pointed at the delete route would look like */
+        return Response::error(
+            405,
+            match verb {
+                Method::Get => "That address does not accept this kind of request",
+                Method::Post => "That address only accepts POST",
+            },
+        );
+    }
+    match route {
+        Route::Page => Response::page(INDEX_HTML),
 
-        (Some(Method::Get), "/api/status") => {
+        Route::Status => {
             /* Deliberately reads nothing but values already in memory. A status route that had to
              * ask the FTP server anything would be stuck in exactly the situation somebody is
              * loading it to understand. */
             status(state, state.frame.state.snapshot())
         }
 
-        (Some(Method::Get), "/api/frame/photo") => {
+        Route::FramePhoto => {
             /* The copy the frame scaled for its screen, already the right way up: a couple of
              * hundred kilobytes read from the card, where the original might be on a server that
              * is away */
@@ -259,15 +291,13 @@ pub fn handle<T: FtpTransport>(
                 .snapshot()
                 .current_photo
                 .and_then(|photo| photo.file);
-            match file.map(|file| (std::fs::read(&file), file)) {
-                Some((Ok(bytes), file)) => {
-                    Response::new(200, content_type_of(&file.to_string_lossy()), bytes)
-                }
+            match file.map(std::fs::read) {
+                Some(Ok(bytes)) => Response::new(200, content_type_of(&bytes), bytes),
                 _ => Response::error(404, "There is no photo on screen"),
             }
         }
 
-        (Some(Method::Post), "/api/frame/display-mode") => guarded(request, || {
+        Route::DisplayMode => guarded(request, || {
             let mode = parameter("mode").unwrap_or_default();
             command(
                 state,
@@ -278,7 +308,7 @@ pub fn handle<T: FtpTransport>(
             )
         }),
 
-        (Some(Method::Post), "/api/frame/paused") => guarded(request, || {
+        Route::Paused => guarded(request, || {
             command(
                 state,
                 match parameter("paused").as_deref() {
@@ -290,11 +320,9 @@ pub fn handle<T: FtpTransport>(
             )
         }),
 
-        (Some(Method::Post), "/api/frame/next-photo") => {
-            guarded(request, || command(state, Ok(()), |()| Command::NextPhoto))
-        }
+        Route::NextPhoto => guarded(request, || command(state, Ok(()), |()| Command::NextPhoto)),
 
-        (Some(Method::Post), "/api/frame/setting") => guarded(request, || {
+        Route::Setting => guarded(request, || {
             command(
                 state,
                 setting(
@@ -306,48 +334,94 @@ pub fn handle<T: FtpTransport>(
             )
         }),
 
-        (method, path) if ALBUM_ROUTES.contains(&path) => match &state.files {
-            Some(files) => album(state, files, request, method, &url, body),
+        Route::Album(route) => match &state.files {
+            Some(files) => album(state, files, request, route, &url, body),
             None => Response::error(
                 501,
                 "Only an FTP album can be browsed or changed from the web app",
             ),
         },
-
-        /* A known route reached with the wrong verb, which for the mutating ones is what an <img>
-         * pointed at the delete route would look like */
-        (_, "/" | "/api/status" | "/api/frame/photo") => {
-            Response::error(405, "That address does not accept this kind of request")
-        }
-        (
-            _,
-            "/api/frame/display-mode"
-            | "/api/frame/paused"
-            | "/api/frame/next-photo"
-            | "/api/frame/setting",
-        ) => Response::error(405, "That address only accepts POST"),
-        _ => Response::error(404, "No such address"),
     }
 }
 
-/// The routes that work on the album itself, which only an FTP album has
-const ALBUM_ROUTES: [&str; 8] = [
-    "/api/list",
-    "/api/thumbnail",
-    "/api/photo",
-    "/api/upload",
-    "/api/delete",
-    "/api/mkdir",
-    "/api/rmdir",
-    "/api/edit",
+/// What an address is for
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Route {
+    Page,
+    Status,
+    FramePhoto,
+    DisplayMode,
+    Paused,
+    NextPhoto,
+    Setting,
+    /// The routes that work on the album itself, which only an FTP album has
+    Album(AlbumRoute),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AlbumRoute {
+    List,
+    Thumbnail,
+    Photo,
+    Upload,
+    Delete,
+    Edit,
+    MakeDirectory,
+    RemoveDirectory,
+}
+
+/// Every address the web app answers, with the one verb each answers to. The only list of them.
+const ROUTES: [(&str, Method, Route); 15] = [
+    ("/", Method::Get, Route::Page),
+    ("/api/status", Method::Get, Route::Status),
+    ("/api/frame/photo", Method::Get, Route::FramePhoto),
+    ("/api/frame/display-mode", Method::Post, Route::DisplayMode),
+    ("/api/frame/paused", Method::Post, Route::Paused),
+    ("/api/frame/next-photo", Method::Post, Route::NextPhoto),
+    ("/api/frame/setting", Method::Post, Route::Setting),
+    ("/api/list", Method::Get, Route::Album(AlbumRoute::List)),
+    (
+        "/api/thumbnail",
+        Method::Get,
+        Route::Album(AlbumRoute::Thumbnail),
+    ),
+    ("/api/photo", Method::Get, Route::Album(AlbumRoute::Photo)),
+    (
+        "/api/upload",
+        Method::Post,
+        Route::Album(AlbumRoute::Upload),
+    ),
+    (
+        "/api/delete",
+        Method::Post,
+        Route::Album(AlbumRoute::Delete),
+    ),
+    ("/api/edit", Method::Post, Route::Album(AlbumRoute::Edit)),
+    (
+        "/api/mkdir",
+        Method::Post,
+        Route::Album(AlbumRoute::MakeDirectory),
+    ),
+    (
+        "/api/rmdir",
+        Method::Post,
+        Route::Album(AlbumRoute::RemoveDirectory),
+    ),
 ];
 
-/// Answers a request to one of the [ALBUM_ROUTES]
+fn route_of(path: &str) -> Option<(Method, Route)> {
+    ROUTES
+        .iter()
+        .find(|(known, _, _)| *known == path)
+        .map(|&(_, verb, route)| (verb, route))
+}
+
+/// Answers a request to one of the album's routes, with the verb already checked
 fn album<T: FtpTransport>(
     state: &AppState<T>,
     files: &FtpFiles<T>,
     request: &Request,
-    method: Option<Method>,
+    route: AlbumRoute,
     url: &Url,
     body: &mut dyn Read,
 ) -> Response {
@@ -356,8 +430,8 @@ fn album<T: FtpTransport>(
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.into_owned())
     };
-    match (method, url.path()) {
-        (Some(Method::Get), "/api/list") => match files.list(&raw(url, "path")) {
+    match route {
+        AlbumRoute::List => match files.list(&raw(url, "path")) {
             Ok(listing) => Response::json(
                 200,
                 &json!({
@@ -380,7 +454,7 @@ fn album<T: FtpTransport>(
             Err(error) => failed(error),
         },
 
-        (Some(Method::Get), "/api/thumbnail") => {
+        AlbumRoute::Thumbnail => {
             let path = raw(url, "path");
             /* Kept apart by the modified time the listing gave, which an edit changes */
             let modified = parameter("modified").filter(|modified| !modified.is_empty());
@@ -388,16 +462,29 @@ fn album<T: FtpTransport>(
              * Reading the beginning of a local file costs nothing and cannot half-fail, where the
              * same thing over FTP needs a partial transfer -- which on this project's own server
              * means an abort that leaves the session unusable. */
+            /* Looked up only once the cache has missed, as it reads the mirror's index. The
+             * mirror knows the photo by its path decoded, where the request carries it encoded;
+             * a path that does not resolve is left for the server to refuse. */
+            let copy = std::cell::OnceCell::new();
+            let copy = || {
+                copy.get_or_init(|| {
+                    files
+                        .album_key(&path)
+                        .ok()
+                        .and_then(|key| state.mirrored_copy(&key, modified.as_deref()))
+                })
+                .as_ref()
+            };
             match state.thumbnails.get(
                 &thumbnails::key(&path, modified.as_deref()),
                 || {
-                    state
-                        .mirrored_head(&path, PREVIEW_HEAD_BYTES)
+                    copy()
+                        .and_then(|copy| head_of(copy, PREVIEW_HEAD_BYTES))
                         .map_or_else(|| files.read_head(&path, PREVIEW_HEAD_BYTES), Ok)
                 },
                 || {
-                    state
-                        .mirrored_whole(&path)
+                    copy()
+                        .and_then(whole_of)
                         .map_or_else(|| files.read(&path), Ok)
                 },
             ) {
@@ -406,15 +493,15 @@ fn album<T: FtpTransport>(
             }
         }
 
-        (Some(Method::Get), "/api/photo") => {
+        AlbumRoute::Photo => {
             let path = raw(url, "path");
             match files.read(&path) {
-                Ok(bytes) => Response::photo(bytes.to_vec(), content_type_of(&path)),
+                Ok(bytes) => Response::photo(bytes.to_vec(), content_type_of(&bytes)),
                 Err(error) => failed(error),
             }
         }
 
-        (Some(Method::Post), "/api/upload") => guarded(request, || {
+        AlbumRoute::Upload => guarded(request, || {
             let Some(announced_length) = request.announced_length else {
                 /* Without it a transfer that stops early is indistinguishable from one that
                  * finished, and a truncated photo would reach the album */
@@ -426,7 +513,7 @@ fn album<T: FtpTransport>(
             }
         }),
 
-        (Some(Method::Post), "/api/delete") => guarded(request, || {
+        AlbumRoute::Delete => guarded(request, || {
             let path = raw(url, "path");
             match files.delete_photo(&path) {
                 Ok(()) => {
@@ -437,7 +524,7 @@ fn album<T: FtpTransport>(
             }
         }),
 
-        (Some(Method::Post), "/api/edit") => guarded(request, || {
+        AlbumRoute::Edit => guarded(request, || {
             let edit = match edit_of(parameter("turns").as_deref(), parameter("crop").as_deref()) {
                 Ok(edit) => edit,
                 Err(message) => return Response::error(400, &message),
@@ -471,14 +558,14 @@ fn album<T: FtpTransport>(
             }
         }),
 
-        (Some(Method::Post), "/api/mkdir") => guarded(request, || {
+        AlbumRoute::MakeDirectory => guarded(request, || {
             match files.create_directory(&raw(url, "path"), &raw(url, "name")) {
                 Ok(name) => Response::json(201, &json!({ "name": name })),
                 Err(error) => failed(error),
             }
         }),
 
-        (Some(Method::Post), "/api/rmdir") => guarded(request, || {
+        AlbumRoute::RemoveDirectory => guarded(request, || {
             let path = raw(url, "path");
             match files.delete_directory(&path) {
                 Ok(()) => {
@@ -490,11 +577,6 @@ fn album<T: FtpTransport>(
                 Err(error) => failed(error),
             }
         }),
-
-        (_, "/api/list" | "/api/thumbnail" | "/api/photo") => {
-            Response::error(405, "That address does not accept this kind of request")
-        }
-        _ => Response::error(405, "That address only accepts POST"),
     }
 }
 
@@ -547,29 +629,18 @@ fn setting(
 }
 
 fn status<T>(state: &AppState<T>, frame: FrameSnapshot) -> Response {
-    Response::json(
-        200,
-        &status_json(
-            &state.diagnostics.snapshot(),
-            &frame,
-            state.frame.has_motion_sensor,
-            state.files.is_some(),
-            state.config.screen,
-        ),
-    )
+    Response::json(200, &status_json(state, &frame))
 }
 
-/// The status as the page and a soak test both read it.
+/// The status as the page and a soak test both read it, with the frame as `frame` says, which is
+/// the frame as it was asked to be when answering a command.
 ///
 /// Ages rather than timestamps: the question being asked is always "has this been stuck", and an
 /// age answers it without anyone doing arithmetic against a clock that may not even agree.
-fn status_json(
-    snapshot: &Snapshot,
-    frame: &FrameSnapshot,
-    has_motion_sensor: bool,
-    album_can_be_changed: bool,
-    (screen_width, screen_height): (u32, u32),
-) -> serde_json::Value {
+fn status_json<T>(state: &AppState<T>, frame: &FrameSnapshot) -> serde_json::Value {
+    let snapshot = state.diagnostics.snapshot();
+    let has_motion_sensor = state.frame.has_motion_sensor;
+    let (screen_width, screen_height) = state.config.screen;
     let last_photo_shown_ago = snapshot.last_photo_shown.as_ref().map(|event| event.ago);
     json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -601,7 +672,9 @@ fn status_json(
             "out_of_space": mirror.out_of_space,
         })),
         /* Whether anybody is there and what the display is doing, so that standby and a paused
-         * slideshow can be told from a stall here as well as in Home Assistant */
+         * slideshow can be told from a stall here as well as in Home Assistant. Motion means
+         * something only with a sensor, which a build with the feature may still not have. */
+        "has_motion_sensor": has_motion_sensor,
         "motion": frame.motion.map(|motion| match motion {
             Motion::Detected => "detected",
             Motion::Clear { .. } => "clear",
@@ -611,12 +684,14 @@ fn status_json(
         "display_mode": frame.display_mode.name(),
         "paused": frame.paused,
         "stalled": frame.is_stalled(Instant::now(), last_photo_shown_ago),
-        /* What the page may change, with the ranges it may change them in. The motion sensor's
-         * settings only with a motion sensor, as in Home Assistant. */
+        /* What the page may change, by the names Home Assistant gives them and with the ranges it
+         * may change them in. The motion sensor's settings only with a motion sensor, as in Home
+         * Assistant. */
         "settings": Setting::offered(has_motion_sensor)
             .map(|setting| {
                 let range = setting.seconds();
                 (setting.key().to_string(), json!({
+                    "name": setting.name(),
                     "seconds": frame.settings.get(setting).as_secs(),
                     "min": range.start(),
                     "max": range.end(),
@@ -629,7 +704,7 @@ fn status_json(
             "name": photo.key.rsplit('/').next().unwrap_or(&photo.key),
             "path": photo.key,
         })),
-        "album_can_be_changed": album_can_be_changed,
+        "album_can_be_changed": state.files.is_some(),
         /* The shape a photo has to be to fill the screen, which the editor offers to crop to */
         "screen": { "width": screen_width, "height": screen_height },
     })
@@ -638,12 +713,11 @@ fn status_json(
 /// The edit the page asked for: `turns` quarter turns clockwise, negative ones to the left, and a
 /// `crop` of `x,y,width,height` in the photo as it is shown once turned
 fn edit_of(turns: Option<&str>, crop: Option<&str>) -> Result<Edit, String> {
-    let quarter_turns = match turns.filter(|turns| !turns.is_empty()) {
+    let turns = match turns.filter(|turns| !turns.is_empty()) {
         None => 0,
         Some(turns) => turns
             .parse::<i64>()
-            .map_err(|_| "Turns is a whole number of quarter turns".to_string())?
-            .rem_euclid(4) as u8,
+            .map_err(|_| "Turns is a whole number of quarter turns".to_string())?,
     };
     let crop = match crop.filter(|crop| !crop.is_empty()) {
         None => None,
@@ -665,24 +739,18 @@ fn edit_of(turns: Option<&str>, crop: Option<&str>) -> Result<Edit, String> {
             })
         }
     };
-    if quarter_turns == 0 && crop.is_none() {
-        return Err("There is nothing to change".to_string());
-    }
-    Ok(Edit {
-        quarter_turns,
-        crop,
-    })
+    Edit::new(turns, crop).map_err(|refused| refused.to_string())
 }
 
-/// Which of the two formats a photo is in.
+/// Which of the two formats a photo is in, told from its bytes. Its name can say otherwise: the
+/// screen-sized copy of a PNG keeps the PNG's name and is a JPEG.
 ///
-/// `files` has already refused anything that is not one of them, so the choice is only between
-/// these two and the extension is all it takes.
-fn content_type_of(path: &str) -> &'static str {
-    if path.to_ascii_lowercase().ends_with(".png") {
-        "image/png"
-    } else {
-        "image/jpeg"
+/// `files` has already refused anything that is not one of them, and the frame's own copies are
+/// JPEGs, so the choice is only between these two.
+fn content_type_of(photo: &[u8]) -> &'static str {
+    match image::guess_format(photo) {
+        Ok(image::ImageFormat::Png) => "image/png",
+        _ => "image/jpeg",
     }
 }
 
@@ -820,49 +888,14 @@ mod tests {
     use mockall::predicate::eq;
 
     use crate::{
-        frame_state::{
-            Command, Commands, Control, CurrentPhoto, DisplayMode, FrameState, Setting, Settings,
-        },
-        ftp::{Credentials, DirEntry, FtpAddress, FtpSession, MockFtpTransport},
-        web::Refresh,
+        frame_state::{Command, CurrentPhoto, DisplayMode, Setting},
+        ftp::{DirEntry, MockFtpTransport},
+        web::test_state::{PASSWORD, USER, config, state},
     };
 
-    const USER: &str = "frame";
-    const PASSWORD: &str = "hunter2hunter2";
     const HOST: &str = "192.168.1.50:8080";
 
-    fn config() -> WebConfig {
-        WebConfig {
-            user: USER.to_string(),
-            password: PASSWORD.to_string(),
-            bind: "0.0.0.0:8080".parse().unwrap(),
-            screen: (1080, 1920),
-        }
-    }
-
-    const SETTINGS: Settings = Settings {
-        motion_hold: Duration::ZERO,
-        standby_timeout: Duration::from_secs(300),
-        photo_change_interval: Duration::from_secs(30),
-    };
-
-    /// The frame the way `src/lib.rs` hands it over, and the slideshow loop's end of its commands
-    fn frame(has_motion_sensor: bool) -> (Control, std::sync::mpsc::Receiver<Command>) {
-        let commands = Commands::new();
-        let control = Control {
-            state: Arc::new(FrameState::new(SETTINGS)),
-            commands: commands.sender(),
-            has_motion_sensor,
-        };
-        (control, commands.into_receiver())
-    }
-
-    /// An FTP album on a frame without a motion sensor. The commands sent go nowhere; a test that
-    /// looks at them uses [with_frame].
-    fn state(transport: MockFtpTransport) -> AppState<MockFtpTransport> {
-        with_frame(transport, false).0
-    }
-
+    /// An FTP album, and the slideshow loop's end of the commands sent to the frame
     fn with_frame(
         transport: MockFtpTransport,
         has_motion_sensor: bool,
@@ -870,31 +903,14 @@ mod tests {
         AppState<MockFtpTransport>,
         std::sync::mpsc::Receiver<Command>,
     ) {
-        let (control, commands) = frame(has_motion_sensor);
-        let state = AppState {
-            config: config(),
-            files: Some(FtpFiles::new(
-                FtpSession {
-                    address: FtpAddress {
-                        host: "fake.ftp.addr".to_string(),
-                        port: 21,
-                        tls: false,
-                    },
-                    credentials: Credentials {
-                        user: "joe".to_string(),
-                        password: "secret".to_string(),
-                    },
-                    root: "/Photos".to_string(),
-                },
-                transport,
-                Refresh::default(),
-            )),
-            thumbnails: Thumbnails::new(1024 * 1024),
-            diagnostics: Arc::new(Diagnostics::new()),
-            mirror: None,
-            frame: control,
-        };
-        (state, commands)
+        let (frame, commands) = crate::web::test_state::frame(has_motion_sensor);
+        (
+            AppState {
+                frame,
+                ..state(transport)
+            },
+            commands,
+        )
     }
 
     /// A Synology or Immich album, which the web app can only show the frame of
@@ -1407,21 +1423,22 @@ mod tests {
 
     #[test]
     fn handle_serves_a_png_as_a_png() {
+        let mut png = std::io::Cursor::new(vec![]);
+        image::DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
         let mut transport = MockFtpTransport::new();
         transport.expect_is_connected().return_const(true);
         transport
             .expect_retrieve()
-            .return_once(|_| Ok(Bytes::from_static(b"not really a png")));
+            .return_once(move |_| Ok(Bytes::from(png.into_inner())));
 
         let response = answer(
             &state(transport),
             &request(Method::Get, "/api/photo?path=Holiday%2Fa.PNG"),
         );
 
-        assert_eq!(
-            response.content_type, "image/png",
-            "the extension decides, and it is matched without regard to case"
-        );
+        assert_eq!(response.content_type, "image/png");
     }
 
     #[test]
@@ -1584,8 +1601,22 @@ mod tests {
 
         assert_eq!(
             body["settings"],
-            json!({ "interval": { "seconds": 30, "min": 5, "max": 3600 } })
+            json!({ "interval": { "name": "Interval", "seconds": 30, "min": 5, "max": 3600 } })
         );
+    }
+
+    /// So that the page shows motion only with a motion sensor, as Home Assistant does
+    #[test]
+    fn the_status_says_whether_the_frame_has_a_motion_sensor() {
+        let status = |has_motion_sensor| {
+            body(&answer(
+                &with_frame(MockFtpTransport::new(), has_motion_sensor).0,
+                &request(Method::Get, "/api/status"),
+            ))
+        };
+
+        assert_eq!(status(true)["has_motion_sensor"], true);
+        assert_eq!(status(false)["has_motion_sensor"], false);
     }
 
     #[test]
@@ -1647,7 +1678,7 @@ mod tests {
 
     #[test]
     fn the_photo_on_screen_is_served_from_the_copy_it_was_shown_from() {
-        let directory = a_mirror_holding("shown.jpg");
+        let directory = a_directory_holding("shown.jpg");
         let state = state(MockFtpTransport::new());
         state.frame.state.set_current_photo(Some(CurrentPhoto {
             key: "a.jpg".to_string(),
@@ -1659,6 +1690,23 @@ mod tests {
         assert_eq!(response.status, 200);
         assert_eq!(response.content_type, "image/jpeg");
         assert_eq!(response.body, crate::web::thumbnails::TEST_JPEG);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// The screen-sized copy of a PNG keeps the PNG's name but is a JPEG
+    #[test]
+    fn the_photo_on_screen_is_served_as_what_its_copy_is_rather_than_what_its_name_says() {
+        let directory = a_directory_holding("screenshot.png");
+        let state = state(MockFtpTransport::new());
+        state.frame.state.set_current_photo(Some(CurrentPhoto {
+            key: "screenshot.png".to_string(),
+            file: Some(directory.join("screenshot.png")),
+        }));
+
+        let response = answer(&state, &request(Method::Get, "/api/frame/photo"));
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_type, "image/jpeg");
         let _ = fs::remove_dir_all(&directory);
     }
 
@@ -1733,23 +1781,12 @@ mod tests {
     /* Previews made from the mirrored album */
 
     use anyhow::anyhow;
-    use std::{fs, path::Path};
+    use std::{fs, path::PathBuf};
 
-    fn with_mirrored(
-        state: AppState<MockFtpTransport>,
-        photos: &Path,
-    ) -> AppState<MockFtpTransport> {
-        AppState {
-            mirror: Some(crate::mirror::Album {
-                photos: photos.to_path_buf(),
-                /* No screen-sized copies, so previews come from the originals */
-                renders: photos.join("none-here"),
-            }),
-            ..state
-        }
-    }
+    use crate::mirror::Album;
 
-    fn a_mirror_holding(name: &str) -> std::path::PathBuf {
+    /// A directory for this test alone, empty
+    fn scratch_directory() -> PathBuf {
         let directory = std::env::temp_dir().join(format!(
             "syno-photo-frame-web-mirror-{}-{:?}",
             std::process::id(),
@@ -1757,25 +1794,62 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    /// A directory holding a photo called `name`
+    fn a_directory_holding(name: &str) -> PathBuf {
+        let directory = scratch_directory();
         fs::write(directory.join(name), crate::web::thumbnails::TEST_JPEG).unwrap();
         directory
     }
 
-    /// The gallery's whole reason for touching the server was to make previews. With the album on
-    /// the card it does not need to, which is what lets the gallery work while the server is away.
-    #[test]
-    fn a_preview_is_made_from_the_mirrored_album_without_asking_the_server() {
-        let photos = a_mirror_holding("a.jpg");
-        /* A transport that fails anything it is asked, standing in for a server that is not there */
+    /// A mirror on the card holding each of `photos`, given as its key, its fingerprint and its
+    /// bytes, and where it is to clean up
+    fn a_mirror_holding(photos: &[(&str, Option<&str>, &[u8])]) -> (PathBuf, Album) {
+        let directory = scratch_directory();
+        let album = Album::holding(&directory, photos);
+        (directory, album)
+    }
+
+    fn with_mirrored(
+        state: AppState<MockFtpTransport>,
+        album: Album,
+    ) -> AppState<MockFtpTransport> {
+        AppState {
+            mirror: Some(album),
+            ..state
+        }
+    }
+
+    /// A transport that fails anything it is asked, standing in for a server that is not there
+    fn a_server_that_is_away() -> MockFtpTransport {
         let mut transport = MockFtpTransport::new();
         transport.expect_is_connected().return_const(false);
         transport
             .expect_connect()
             .returning(|_, _| Err(anyhow!("the server is not answering")));
+        transport
+    }
+
+    /// When the photo was listed, as the page puts it in an address
+    const LISTED_IN_AN_ADDRESS: &str = "2025-11-28T10%3A00%3A00%2B00%3A00";
+    /// The fingerprint the mirror keeps for the photo listed then
+    const FINGERPRINT: Option<&str> = Some("2025-11-28T10:00:00+00:00 4096 bytes");
+
+    /// The gallery's whole reason for touching the server was to make previews. With the album on
+    /// the card it does not need to, which is what lets the gallery work while the server is away.
+    #[test]
+    fn a_preview_is_made_from_the_mirrored_album_without_asking_the_server() {
+        let (directory, album) =
+            a_mirror_holding(&[("a.jpg", FINGERPRINT, crate::web::thumbnails::TEST_JPEG)]);
 
         let response = answer(
-            &with_mirrored(state(transport), &photos),
-            &request(Method::Get, "/api/thumbnail?path=a.jpg"),
+            &with_mirrored(state(a_server_that_is_away()), album),
+            &request(
+                Method::Get,
+                &format!("/api/thumbnail?path=a.jpg&modified={LISTED_IN_AN_ADDRESS}"),
+            ),
         );
 
         assert_eq!(
@@ -1784,7 +1858,29 @@ mod tests {
         );
         assert_eq!(response.content_type, "image/jpeg");
         assert!(!response.body.is_empty());
-        let _ = fs::remove_dir_all(&photos);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// The page sends the path percent-encoded, slashes and spaces included, and the mirror keeps
+    /// the photo under its path as the album has it
+    #[test]
+    fn a_preview_of_a_photo_in_a_folder_with_a_space_in_its_name_is_made_from_the_mirror() {
+        let (directory, album) = a_mirror_holding(&[(
+            "summer 2025/beach day.jpg",
+            FINGERPRINT,
+            crate::web::thumbnails::TEST_JPEG,
+        )]);
+
+        let response = answer(
+            &with_mirrored(state(a_server_that_is_away()), album),
+            &request(
+                Method::Get,
+                "/api/thumbnail?path=summer%202025%2Fbeach%20day.jpg",
+            ),
+        );
+
+        assert_eq!(response.status, 200, "the photo is on the card");
+        let _ = fs::remove_dir_all(&directory);
     }
 
     /// About two photos in five on this album carry no embedded preview, so making their preview
@@ -1792,11 +1888,8 @@ mod tests {
     /// the difference between a tile appearing at once and a tile taking a second and a half.
     #[test]
     fn a_preview_is_made_from_the_screen_sized_copy_when_there_is_one() {
-        let photos = a_mirror_holding("a.jpg");
-        let renders = photos.join("renders");
-        fs::create_dir_all(&renders).unwrap();
-        /* Something only the renders directory could have supplied */
-        let marker = {
+        /* Something only the screen-sized copy could have supplied: the original is not a photo */
+        let rendering = {
             let image = crate::img::load_from_memory(crate::web::thumbnails::TEST_JPEG).unwrap();
             let small = crate::img::Framed::resize(&image, image.width() / 2, image.height() / 2);
             let mut bytes = Vec::new();
@@ -1805,23 +1898,17 @@ mod tests {
                 .unwrap();
             bytes
         };
-        fs::write(renders.join("a.jpg"), &marker).unwrap();
+        let (directory, album) = a_mirror_holding(&[("a.jpg", FINGERPRINT, b"not a photo")]);
+        let album = album.with_rendering("a.jpg", &rendering);
 
-        let mut transport = MockFtpTransport::new();
-        transport.expect_is_connected().return_const(false);
-        let state = AppState {
-            mirror: Some(crate::mirror::Album {
-                photos: photos.clone(),
-                renders: renders.clone(),
-            }),
-            ..state(transport)
-        };
-
-        let response = answer(&state, &request(Method::Get, "/api/thumbnail?path=a.jpg"));
+        let response = answer(
+            &with_mirrored(state(a_server_that_is_away()), album),
+            &request(Method::Get, "/api/thumbnail?path=a.jpg"),
+        );
 
         assert_eq!(response.status, 200, "no server was needed");
         assert!(!response.body.is_empty());
-        let _ = fs::remove_dir_all(&photos);
+        let _ = fs::remove_dir_all(&directory);
     }
 
     /* Editing a photo (ADR 0004) */
@@ -1963,11 +2050,11 @@ mod tests {
     #[test]
     fn an_edit_replaces_the_photo_under_its_own_name_and_the_gallery_shows_the_edit() {
         let original = oriented::jpeg(Some(1));
-        let photos = a_mirror_holding("a.jpg");
-        fs::write(photos.join("a.jpg"), &original).unwrap();
         let server = FakeServer::holding("/Photos/a.jpg", &original);
-        let state = with_mirrored(state(server.transport()), &photos);
-        let before = preview(&state, "a.jpg", &server.modified("/Photos/a.jpg"));
+        let listed = server.modified("/Photos/a.jpg");
+        let (photos, album) = a_mirror_holding(&[("a.jpg", Some(&listed), &original)]);
+        let state = with_mirrored(state(server.transport()), album);
+        let before = preview(&state, "a.jpg", &listed);
         assert!(before.width() > before.height(), "the photo starts wide");
 
         let response = answer(
@@ -1992,6 +2079,33 @@ mod tests {
         assert!(
             after.width() < after.height(),
             "the gallery shows it turned"
+        );
+        let _ = fs::remove_dir_all(&photos);
+    }
+
+    /// The edit's preview, made from the edit itself, can be gone by the time the page asks for
+    /// it, as anything in the cache can once it has had to make room. The mirror holds the photo
+    /// as it was until its next pass, so a preview made from there would show the photo unturned,
+    /// and be kept as the edit's preview for good.
+    #[test]
+    fn a_preview_of_a_version_the_mirror_does_not_hold_yet_is_made_from_the_server() {
+        let original = oriented::jpeg(Some(1));
+        let server = FakeServer::holding("/Photos/a.jpg", &original);
+        let listed = server.modified("/Photos/a.jpg");
+        let (photos, album) = a_mirror_holding(&[("a.jpg", Some(&listed), &original)]);
+        let state = with_mirrored(state(server.transport()), album);
+        let response = answer(
+            &state,
+            &request(Method::Post, "/api/edit?path=a.jpg&turns=1"),
+        );
+        assert_eq!(response.status, 200, "{:?}", body(&response));
+
+        state.thumbnails.forget("a.jpg");
+        let after = preview(&state, "a.jpg", &server.modified("/Photos/a.jpg"));
+
+        assert!(
+            after.width() < after.height(),
+            "the preview is of the edit, not of the copy on the card"
         );
         let _ = fs::remove_dir_all(&photos);
     }
@@ -2040,7 +2154,8 @@ mod tests {
     /// A photo the mirror has not got yet still has to get a preview, the old way.
     #[test]
     fn a_photo_that_is_not_mirrored_still_falls_back_to_the_server() {
-        let photos = a_mirror_holding("a.jpg");
+        let (photos, album) =
+            a_mirror_holding(&[("a.jpg", FINGERPRINT, crate::web::thumbnails::TEST_JPEG)]);
         let mut transport = MockFtpTransport::new();
         transport.expect_is_connected().return_const(true);
         transport
@@ -2051,7 +2166,7 @@ mod tests {
             .return_once(|_| Ok(Bytes::from_static(crate::web::thumbnails::TEST_JPEG)));
 
         let response = answer(
-            &with_mirrored(state(transport), &photos),
+            &with_mirrored(state(transport), album),
             &request(Method::Get, "/api/thumbnail?path=not-mirrored.jpg"),
         );
 

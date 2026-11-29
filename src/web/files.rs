@@ -17,9 +17,9 @@ use percent_encoding::percent_decode_str;
 use rand::{RngExt, rng};
 
 use crate::{
+    album_changes::AlbumChanges,
     api_client::ftp_client::{EXCLUDED_DIRECTORIES, PHOTO_EXTENSIONS, is_photo},
     ftp::{EntryKind, FtpSession, FtpTransport, validate_path, with_reconnect},
-    refresh::Refresh,
 };
 
 /// Bounds a path so that a request cannot make the program build an arbitrarily long FTP command
@@ -95,22 +95,22 @@ pub struct FtpFiles<T> {
     /// uses, so that giving the accept loop more than one worker stays a one-line change.
     /// Uncontended it costs nothing.
     transport: Mutex<T>,
-    refresh: Refresh,
+    album_changes: AlbumChanges,
 }
 
 impl<T: FtpTransport> FtpFiles<T> {
-    pub const fn new(session: FtpSession, transport: T, refresh: Refresh) -> Self {
+    pub const fn new(session: FtpSession, transport: T, album_changes: AlbumChanges) -> Self {
         Self {
             session,
             transport: Mutex::new(transport),
-            refresh,
+            album_changes,
         }
     }
 
     /// Lets a test hold on to the handle the mirror would be watching
     #[cfg(test)]
-    fn with_refresh(mut self, refresh: Refresh) -> Self {
-        self.refresh = refresh;
+    fn with_album_changes(mut self, album_changes: AlbumChanges) -> Self {
+        self.album_changes = album_changes;
         self
     }
 
@@ -144,6 +144,17 @@ impl<T: FtpTransport> FtpFiles<T> {
         Ok(listing)
     }
 
+    /// The photo's path the way the slideshow and the mirror know it: decoded, checked, and
+    /// relative to the directory the share link points at, for example `summer/IMG 1.jpg`
+    pub fn album_key(&self, photo: &str) -> Result<String> {
+        let path = resolve_photo(&self.session.root, photo)?;
+        let root = join(&self.session.root, "");
+        Ok(path
+            .strip_prefix(&root)
+            .expect("a resolved photo is below the root")
+            .to_string())
+    }
+
     /// Downloads a photo, for the thumbnail to be rendered from
     pub fn read(&self, photo: &str) -> Result<Bytes> {
         let path = resolve_photo(&self.session.root, photo)?;
@@ -174,7 +185,7 @@ impl<T: FtpTransport> FtpFiles<T> {
         let name = sanitize_file_name(name)?;
         /* Under way for as long as the bytes are arriving, which over a phone's Wi-Fi can be the
          * longest part of a batch, so that the mirror does not list half way through one */
-        let change = self.refresh.change();
+        let change = self.album_changes.change();
 
         /* Listing the directory also establishes the session, so that the upload below, which
          * cannot be retried, does not have to open one. */
@@ -236,7 +247,7 @@ impl<T: FtpTransport> FtpFiles<T> {
             .rsplit_once('/')
             .expect("a resolved photo is an absolute path");
         let directory = if directory.is_empty() { "/" } else { directory };
-        let change = self.refresh.change();
+        let change = self.album_changes.change();
 
         let temporary = join(directory, &temporary_name());
         /* Unlike an upload's, the source is in memory, so a second attempt sends it all again */
@@ -279,7 +290,7 @@ impl<T: FtpTransport> FtpFiles<T> {
 
     pub fn delete_photo(&self, photo: &str) -> Result<()> {
         let path = resolve_photo(&self.session.root, photo)?;
-        let change = self.refresh.change();
+        let change = self.album_changes.change();
         self.retrying(|transport| transport.delete_file(&path))?;
         /* The mirror still holds the photo and the rest of the round still lists it, so without a
          * listing it would go on being shown */
@@ -291,7 +302,7 @@ impl<T: FtpTransport> FtpFiles<T> {
     pub fn create_directory(&self, parent: &str, name: &str) -> Result<String> {
         let path = resolve(&self.session.root, parent)?;
         let name = sanitize_directory_name(name)?;
-        let change = self.refresh.change();
+        let change = self.album_changes.change();
         self.retrying(|transport| transport.create_directory(&join(&path, &name)))
             .map_err(name_taken)?;
         /* A new directory holds no photos yet, so on its own this changes nothing on the frame.
@@ -309,7 +320,7 @@ impl<T: FtpTransport> FtpFiles<T> {
             ))
         }
         let path = resolve(&self.session.root, directory)?;
-        let change = self.refresh.change();
+        let change = self.album_changes.change();
         self.retrying(|transport| transport.delete_directory(&path))
             .map_err(directory_not_empty)?;
         /* Only empty directories can go, so no photo went with it; see create_directory for why
@@ -596,9 +607,10 @@ mod tests {
     use chrono::TimeZone;
     use mockall::predicate::eq;
 
-    use crate::ftp::{Credentials, DirEntry, FtpAddress, MockFtpTransport};
-
-    const ROOT: &str = "/Photos";
+    use crate::{
+        ftp::{DirEntry, MockFtpTransport},
+        web::test_state::{self, ROOT},
+    };
 
     /* resolve */
 
@@ -820,27 +832,12 @@ mod tests {
     /* FtpFiles */
 
     fn files(transport: MockFtpTransport) -> FtpFiles<MockFtpTransport> {
-        FtpFiles::new(
-            FtpSession {
-                address: FtpAddress {
-                    host: "fake.ftp.addr".to_string(),
-                    port: 21,
-                    tls: false,
-                },
-                credentials: Credentials {
-                    user: "joe".to_string(),
-                    password: "hunter2".to_string(),
-                },
-                root: ROOT.to_string(),
-            },
-            transport,
-            Refresh::default(),
-        )
+        test_state::files(transport, AlbumChanges::default())
     }
 
     /// Whether the mirror, looking now, would list the album because of a change made here
-    fn asks_for_a_listing(refresh: &Refresh) -> bool {
-        refresh.take_listing(Duration::ZERO)
+    fn asks_for_a_listing(album_changes: &AlbumChanges) -> bool {
+        album_changes.take_pass(Duration::ZERO)
     }
 
     fn connected() -> MockFtpTransport {
@@ -1041,15 +1038,15 @@ mod tests {
         transport.expect_list_dir().return_once(|_| Ok(vec![]));
         transport.expect_store().return_once(|_, _| Ok(5));
         transport.expect_rename().return_once(|_, _| Ok(()));
-        let refresh = Refresh::default();
-        let files = files(transport).with_refresh(refresh.clone());
+        let album_changes = AlbumChanges::default();
+        let files = files(transport).with_album_changes(album_changes.clone());
 
         files
             .upload("", "IMG_1234.jpg", 5, &mut Cursor::new(b"photo"))
             .unwrap();
 
         assert!(
-            asks_for_a_listing(&refresh),
+            asks_for_a_listing(&album_changes),
             "an uploaded photo has to reach the slideshow before its round ends"
         );
     }
@@ -1059,8 +1056,8 @@ mod tests {
     /// listing per photo of the batch.
     #[test]
     fn an_upload_holds_the_listing_back_while_its_bytes_are_arriving() {
-        let refresh = Refresh::default();
-        let watched = refresh.clone();
+        let album_changes = AlbumChanges::default();
+        let watched = album_changes.clone();
         let mut transport = connected();
         transport.expect_list_dir().return_once(|_| Ok(vec![]));
         transport.expect_store().return_once(move |_, _| {
@@ -1072,14 +1069,14 @@ mod tests {
         });
         transport.expect_rename().return_once(|_, _| Ok(()));
         files(transport)
-            .with_refresh(refresh.clone())
+            .with_album_changes(album_changes.clone())
             .upload("", "first.jpg", 5, &mut Cursor::new(b"photo"))
             .unwrap();
         /* A first upload has finished, so without the second one holding it back the listing
          * would be taken now */
         let mut transport = connected();
         transport.expect_list_dir().return_once(|_| Ok(vec![]));
-        let watched = refresh.clone();
+        let watched = album_changes.clone();
         transport.expect_store().return_once(move |_, _| {
             assert!(!asks_for_a_listing(&watched));
             Ok(5)
@@ -1087,12 +1084,12 @@ mod tests {
         transport.expect_rename().return_once(|_, _| Ok(()));
 
         files(transport)
-            .with_refresh(refresh.clone())
+            .with_album_changes(album_changes.clone())
             .upload("", "second.jpg", 5, &mut Cursor::new(b"photo"))
             .unwrap();
 
         assert!(
-            asks_for_a_listing(&refresh),
+            asks_for_a_listing(&album_changes),
             "and once the batch is in, both photos are listed together"
         );
     }
@@ -1103,12 +1100,12 @@ mod tests {
         transport.expect_list_dir().return_once(|_| Ok(vec![]));
         transport.expect_store().return_once(|_, _| Ok(3));
         transport.expect_delete_file().return_once(|_| Ok(()));
-        let refresh = Refresh::default();
-        let files = files(transport).with_refresh(refresh.clone());
+        let album_changes = AlbumChanges::default();
+        let files = files(transport).with_album_changes(album_changes.clone());
 
         let _ = files.upload("", "IMG_1234.jpg", 5, &mut Cursor::new(b"pho"));
 
-        assert!(!asks_for_a_listing(&refresh));
+        assert!(!asks_for_a_listing(&album_changes));
     }
 
     /// An edit keeps the photo's name: it goes up hidden, like an upload, and then takes the
@@ -1145,10 +1142,10 @@ mod tests {
                     },
                 ])
             });
-        let refresh = Refresh::default();
+        let album_changes = AlbumChanges::default();
 
         let modified = files(transport)
-            .with_refresh(refresh.clone())
+            .with_album_changes(album_changes.clone())
             .replace("summer/IMG_1234.jpg", b"edited")
             .unwrap();
 
@@ -1158,7 +1155,7 @@ mod tests {
             "the time the server now reports, which the previews are keyed by"
         );
         assert!(
-            asks_for_a_listing(&refresh),
+            asks_for_a_listing(&album_changes),
             "the mirror has to fetch the photo again"
         );
     }
@@ -1173,14 +1170,14 @@ mod tests {
             .withf(|path| path.starts_with("/Photos/.upload-"))
             .times(1)
             .return_once(|_| Ok(()));
-        let refresh = Refresh::default();
+        let album_changes = AlbumChanges::default();
 
         let result = files(transport)
-            .with_refresh(refresh.clone())
+            .with_album_changes(album_changes.clone())
             .replace("IMG_1234.jpg", b"edited");
 
         assert!(result.is_err());
-        assert!(!asks_for_a_listing(&refresh));
+        assert!(!asks_for_a_listing(&album_changes));
     }
 
     #[test]
@@ -1223,13 +1220,13 @@ mod tests {
     fn delete_photo_asks_the_mirror_for_a_listing() {
         let mut transport = connected();
         transport.expect_delete_file().return_once(|_| Ok(()));
-        let refresh = Refresh::default();
-        let files = files(transport).with_refresh(refresh.clone());
+        let album_changes = AlbumChanges::default();
+        let files = files(transport).with_album_changes(album_changes.clone());
 
         files.delete_photo("summer/IMG_1234.jpg").unwrap();
 
         assert!(
-            asks_for_a_listing(&refresh),
+            asks_for_a_listing(&album_changes),
             "the mirror still holds the deleted photo, so without a listing it goes on being shown"
         );
     }
@@ -1240,12 +1237,12 @@ mod tests {
         transport
             .expect_delete_file()
             .return_once(|_| Err(anyhow!("no")));
-        let refresh = Refresh::default();
-        let files = files(transport).with_refresh(refresh.clone());
+        let album_changes = AlbumChanges::default();
+        let files = files(transport).with_album_changes(album_changes.clone());
 
         let _ = files.delete_photo("summer/IMG_1234.jpg");
 
-        assert!(!asks_for_a_listing(&refresh));
+        assert!(!asks_for_a_listing(&album_changes));
     }
 
     #[test]
@@ -1277,12 +1274,12 @@ mod tests {
     fn delete_directory_asks_the_mirror_for_a_listing() {
         let mut transport = connected();
         transport.expect_delete_directory().return_once(|_| Ok(()));
-        let refresh = Refresh::default();
-        let files = files(transport).with_refresh(refresh.clone());
+        let album_changes = AlbumChanges::default();
+        let files = files(transport).with_album_changes(album_changes.clone());
 
         files.delete_directory("summer").unwrap();
 
-        assert!(asks_for_a_listing(&refresh));
+        assert!(asks_for_a_listing(&album_changes));
     }
 
     #[test]

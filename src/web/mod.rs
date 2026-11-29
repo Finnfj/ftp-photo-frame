@@ -9,20 +9,21 @@
 pub mod edit;
 pub mod files;
 pub mod routes;
+#[cfg(test)]
+pub(crate) mod test_state;
 pub mod thumbnails;
 
-use std::{io::Read, net::SocketAddr, sync::Arc, time::Duration};
+use std::{io::Read, net::SocketAddr, sync::Arc};
 
 use anyhow::{Result, anyhow};
 use tiny_http::{Header, Request, Response, Server};
 
-pub use crate::refresh::Refresh;
-
 use crate::diagnostics::{Diagnostics, WEB};
 
 use crate::{
+    FtpAlbum,
     frame_state::Control,
-    ftp::{FtpSession, FtpTransport, SuppaFtpTransport},
+    ftp::{FtpTransport, SuppaFtpTransport},
     web::{
         files::FtpFiles,
         routes::{AppState, Method, WebConfig},
@@ -40,17 +41,6 @@ const THUMBNAIL_CACHE_BYTES: usize = 32 * 1024 * 1024;
 /// What the previews kept on disk may take up. A preview is tens of kilobytes, so this is room
 /// for thousands of them, and the oldest go when it is reached.
 const THUMBNAIL_DISK_BYTES: u64 = 64 * 1024 * 1024;
-
-/// An FTP album, which the web app can change as well as show
-pub struct FtpAlbum {
-    /// The web app's own session: an FTP session is stateful, and the slideshow's is busy
-    pub session: FtpSession,
-    pub timeout: Duration,
-    /// Tells the mirror and the slideshow about a change made through the web app
-    pub refresh: Refresh,
-    /// The album as mirrored on the card, which previews are made from
-    pub mirror: Option<crate::mirror::Album>,
-}
 
 /// Everything the serving thread needs, built before it is spawned so that nothing borrows the
 /// command line. `album` is [None] for a Synology or Immich album, of which the web app shows only
@@ -72,9 +62,9 @@ pub fn state(
             Some(FtpFiles::new(
                 album.session,
                 SuppaFtpTransport::new(album.timeout),
-                album.refresh,
+                album.changes,
             )),
-            album.mirror,
+            Some(album.mirror),
         ),
         None => (None, None),
     };
@@ -219,71 +209,47 @@ mod tests {
 
     use std::io::Write;
     use std::net::TcpStream;
+    use std::time::Duration;
 
     use crate::{
-        frame_state::{Commands, FrameState, Settings},
-        ftp::{Credentials, DirEntry, FtpAddress, MockFtpTransport},
-        web::routes::CUSTOM_HEADER,
+        album_changes::AlbumChanges,
+        ftp::{DirEntry, MockFtpTransport},
+        web::{
+            routes::CUSTOM_HEADER,
+            test_state::{self, PASSWORD, USER},
+        },
     };
 
-    const USER: &str = "frame";
-    const PASSWORD: &str = "hunter2hunter2";
+    /// Listening on `address`, telling `changes` about what changes the album. The slideshow loop
+    /// is not running, which these tests do not need: the route table's own tests cover the
+    /// commands.
+    fn state_at(
+        address: SocketAddr,
+        transport: MockFtpTransport,
+        changes: AlbumChanges,
+    ) -> AppState<MockFtpTransport> {
+        AppState {
+            config: WebConfig {
+                bind: address,
+                ..test_state::config()
+            },
+            files: Some(test_state::files(transport, changes)),
+            ..test_state::state(MockFtpTransport::new())
+        }
+    }
 
     /// Starts a server on a port the operating system picks, so that the test cannot collide with
     /// anything else running on the machine
-    fn start(transport: MockFtpTransport) -> (SocketAddr, Refresh) {
+    fn start(transport: MockFtpTransport) -> (SocketAddr, AlbumChanges) {
         let server = Server::http("127.0.0.1:0").expect("binding to an ephemeral port");
         let address = server
             .server_addr()
             .to_ip()
             .expect("the server was asked for an IP address");
-        let refresh = Refresh::default();
-        let state = AppState {
-            config: WebConfig {
-                user: USER.to_string(),
-                password: PASSWORD.to_string(),
-                bind: address,
-                screen: (1920, 1080),
-            },
-            files: Some(FtpFiles::new(fake_session(), transport, refresh.clone())),
-            thumbnails: Thumbnails::new(1024 * 1024),
-            diagnostics: Arc::new(Diagnostics::new()),
-            /* These tests exercise the server against a fake FTP transport, so there is
-             * nothing mirrored to read from */
-            mirror: None,
-            frame: fake_frame(),
-        };
+        let album_changes = AlbumChanges::default();
+        let state = state_at(address, transport, album_changes.clone());
         std::thread::spawn(move || serve(server, state));
-        (address, refresh)
-    }
-
-    /// A frame whose slideshow loop is not running, which these tests do not need: the route
-    /// table's own tests cover the commands
-    fn fake_frame() -> Control {
-        Control {
-            state: Arc::new(FrameState::new(Settings {
-                motion_hold: Duration::ZERO,
-                standby_timeout: Duration::from_secs(300),
-                photo_change_interval: Duration::from_secs(30),
-            })),
-            commands: Commands::new().sender(),
-            has_motion_sensor: false,
-        }
-    }
-
-    fn fake_session() -> FtpSession {
-        FtpSession {
-            address: FtpAddress {
-                host: "fake.ftp.addr".to_string(),
-                port: 21,
-                tls: false,
-            },
-            credentials: Credentials {
-                user: "joe".to_string(),
-                password: "secret".to_string(),
-            },
-            root: "/Photos".to_string(),
-        }
+        (address, album_changes)
     }
 
     /// A minimal HTTP client, so that the test does not depend on how `reqwest` decides to phrase
@@ -332,21 +298,11 @@ mod tests {
             .returning(|_| Ok(bytes::Bytes::from_static(crate::web::thumbnails::TEST_JPEG)));
 
         let server = Server::http("127.0.0.1:8099").expect("port 8099 has to be free");
-        let state = AppState {
-            config: WebConfig {
-                user: USER.to_string(),
-                password: PASSWORD.to_string(),
-                bind: "127.0.0.1:8099".parse().unwrap(),
-                screen: (1920, 1080),
-            },
-            files: Some(FtpFiles::new(fake_session(), transport, Refresh::default())),
-            thumbnails: Thumbnails::new(1024 * 1024),
-            diagnostics: Arc::new(Diagnostics::new()),
-            /* These tests exercise the server against a fake FTP transport, so there is
-             * nothing mirrored to read from */
-            mirror: None,
-            frame: fake_frame(),
-        };
+        let state = state_at(
+            "127.0.0.1:8099".parse().unwrap(),
+            transport,
+            AlbumChanges::default(),
+        );
         println!("Open http://127.0.0.1:8099/ and log in as {USER} / {PASSWORD}");
         serve(server, state);
     }
@@ -377,7 +333,7 @@ mod tests {
             Ok(buffer.len() as u64)
         });
         transport.expect_rename().returning(|_, _| Ok(()));
-        let (address, refresh) = start(transport);
+        let (address, album_changes) = start(transport);
         let body = b"photo bytes";
 
         let (head, answer) = send(
@@ -398,7 +354,7 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 201"), "was {head}");
         assert!(answer.contains("IMG_1234.jpg"), "was {answer}");
         assert!(
-            refresh.take_listing(Duration::ZERO),
+            album_changes.take_pass(Duration::ZERO),
             "an upload has to reach the mirror"
         );
     }

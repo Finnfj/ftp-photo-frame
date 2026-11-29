@@ -171,7 +171,10 @@
     gap: .75rem;
     margin: 0;
   }
-  @media (min-width: 40rem) { .facts { grid-template-columns: repeat(4, 1fr); } }
+  /* One row of however many facts there are: three without a motion sensor, four with one */
+  @media (min-width: 40rem) {
+    .facts { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 1fr; }
+  }
   .fact {
     padding: .75rem;
     border-radius: .7rem;
@@ -856,17 +859,26 @@
     onShow[name]();
   }
 
+  /* Arrow keys move along a row of options, as they do in any tab list or radio group. `steps`
+   * says which keys move which way, and `choose` is handed the option moved to. */
+  function moveWithArrows(options, steps, choose) {
+    for (const option of options) {
+      option.addEventListener('keydown', (event) => {
+        const step = steps[event.key];
+        if (!step) return;
+        event.preventDefault();
+        const next = options[(options.indexOf(option) + step + options.length) % options.length];
+        next.focus();
+        choose(next);
+      });
+    }
+  }
+
   for (const tab of el.tabs) {
     tab.onclick = () => showTab(tab.getAttribute('aria-controls'));
-    /* Arrow keys move between tabs, as they do in any other tab list */
-    tab.onkeydown = (event) => {
-      const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
-      if (!step) return;
-      const index = (el.tabs.indexOf(tab) + step + el.tabs.length) % el.tabs.length;
-      el.tabs[index].focus();
-      showTab(el.tabs[index].getAttribute('aria-controls'));
-    };
   }
+  moveWithArrows(el.tabs, { ArrowRight: 1, ArrowLeft: -1 },
+    (tab) => showTab(tab.getAttribute('aria-controls')));
 
   /* Frame */
 
@@ -874,21 +886,25 @@
    * photo over a slow link legitimately takes seconds; minutes means something is wrong. */
   const STUCK_SECONDS = 120;
 
+  /* A span of time the way a glance wants it: seconds, then minutes, then hours and minutes */
+  function describeDuration(seconds) {
+    if (seconds < 60) return `${seconds}s`;
+    if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
+    return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
+  }
+
   function describeAge(seconds) {
     if (seconds === null || seconds === undefined) return 'never';
-    if (seconds < 60) return `${seconds}s ago`;
-    if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
-    return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m ago`;
+    return `${describeDuration(seconds)} ago`;
   }
 
   function describeFor(seconds) {
-    if (seconds < 60) return `for ${seconds}s`;
-    if (seconds < 3600) return `for ${Math.floor(seconds / 60)}m`;
-    return `for ${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
+    return `for ${describeDuration(seconds)}`;
   }
 
-  /* The four things somebody looking at the frame from across the room wants to know, in the
-   * words of the glossary: standby, paused, motion */
+  /* The things somebody looking at the frame from across the room wants to know, in the words of
+   * the glossary: standby, paused, motion. Motion only with a motion sensor, as in Home
+   * Assistant. */
   function factsOf(status) {
     const display = (() => {
       if (status.display_on === null || status.display_on === undefined) {
@@ -911,12 +927,12 @@
       detected: ['Detected', 'somebody is there'],
       clear: ['Clear', 'nobody seen lately'],
       unreadable: ['Unreadable', 'the sensor does not answer', true],
-    }[status.motion] || ['None', 'no sensor reported'];
+    }[status.motion] || ['Unknown', 'not reported yet'];
     const album = status.album_photos === null
       ? ['Not listed', 'yet']
       : [`${status.album_photos}`, status.album_photos === 1 ? 'photo' : 'photos'];
-    return [['Display', ...display], ['Slideshow', ...slideshow], ['Motion', ...motion],
-      ['Album', ...album]];
+    return [['Display', ...display], ['Slideshow', ...slideshow],
+      ...(status.has_motion_sensor ? [['Motion', ...motion]] : []), ['Album', ...album]];
   }
 
   function renderNow(status) {
@@ -954,7 +970,7 @@
       rows.push(['mirror size', describeBytes(status.mirror.bytes), false]);
       rows.push(['last sync', describeAge(status.mirror.last_sync_seconds_ago), false]);
     }
-    rows.push(['uptime', describeFor(status.uptime_seconds).replace('for ', ''), false]);
+    rows.push(['uptime', describeDuration(status.uptime_seconds), false]);
     rows.push(['version', status.version, false]);
 
     el.statusList.replaceChildren();
@@ -974,12 +990,12 @@
     return `${(bytes / 1024 / 1024 / 1024).toFixed(1)} GB`;
   }
 
-  /* The settings by the names Home Assistant gives them. The frame says which it offers and in
-   * what range: the motion sensor's only with a motion sensor. */
-  const SETTINGS = {
-    interval: ['Interval', 'How long each photo is shown'],
-    standby_timeout: ['Standby timeout', 'How long nobody has to be seen before the display goes to standby'],
-    motion_hold: ['Hold time', 'How long motion stays on after the last movement'],
+  /* What each setting is for. The frame says which it offers, what each is called and in what
+   * range: the motion sensor's only with a motion sensor. */
+  const SETTING_HINTS = {
+    interval: 'How long each photo is shown',
+    standby_timeout: 'How long nobody has to be seen before the display goes to standby',
+    motion_hold: 'How long motion stays on after the last movement',
   };
 
   function renderOnScreen(status) {
@@ -1024,11 +1040,10 @@
   }
 
   function settingRow(key, setting) {
-    const [name, hint] = SETTINGS[key] || [key, ''];
     const id = `setting-${key}`;
     const label = document.createElement('label');
     label.htmlFor = id;
-    label.textContent = name;
+    label.textContent = setting.name;
     const input = document.createElement('input');
     input.id = id;
     input.type = 'number';
@@ -1036,13 +1051,14 @@
     input.min = setting.min;
     input.max = setting.max;
     input.step = 1;
-    input.onchange = () => changeSetting(key, input);
+    input.onchange = () => changeSetting(key, setting.name, input);
     const field = document.createElement('span');
     field.className = 'field';
     field.append(input, 's');
     const description = document.createElement('p');
     description.className = 'hint';
-    description.textContent = `${hint}, ${setting.min} to ${setting.max} seconds`;
+    const range = `${setting.min} to ${setting.max} seconds`;
+    description.textContent = SETTING_HINTS[key] ? `${SETTING_HINTS[key]}, ${range}` : range;
 
     const row = document.createElement('div');
     row.className = 'setting';
@@ -1088,10 +1104,10 @@
     }
   }
 
-  function changeSetting(key, input) {
+  function changeSetting(key, name, input) {
     const seconds = Number(input.value);
     if (!Number.isInteger(seconds) || seconds < Number(input.min) || seconds > Number(input.max)) {
-      showError(new Error(`${SETTINGS[key][0]} is a whole number of seconds from ${input.min} to ${input.max}`));
+      showError(new Error(`${name} is a whole number of seconds from ${input.min} to ${input.max}`));
       if (lastStatus) input.value = lastStatus.settings[key].seconds;
       return;
     }
@@ -1106,17 +1122,9 @@
       if (button.getAttribute('aria-checked') === 'true') return;
       command('/api/frame/display-mode', { mode: button.dataset.mode }, button);
     };
-    /* Arrow keys move the choice, as in any other radio group */
-    button.onkeydown = (event) => {
-      const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
-      if (!step) return;
-      event.preventDefault();
-      const index = (el.displayModes.indexOf(button) + step + el.displayModes.length)
-        % el.displayModes.length;
-      el.displayModes[index].focus();
-      el.displayModes[index].click();
-    };
   }
+  moveWithArrows(el.displayModes, { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 },
+    (button) => button.click());
 
   /* Cheap enough to poll: the route reads values already in memory and touches no FTP. The server
    * answers one request at a time, so this rather than a connection held open; and only while the
