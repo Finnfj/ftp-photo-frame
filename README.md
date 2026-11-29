@@ -255,6 +255,11 @@ and never ended is visible as an unpaired line.
   on a server that lists with LIST only, the frame may not notice a turn,
   which usually leaves the file's size unchanged, until the photo changes
   again
+* Saving an edit uploads the edited photo under a hidden name and then
+  renames it over the original. Whether a rename may replace a file that
+  is already there is up to the FTP server: most allow it, but a server
+  that refuses makes every edit fail. The page then reports what the
+  server said, and the photo stays as it was
 * Deleting the last photo leaves the frame showing whatever was on
   screen until a photo is uploaded again, which it checks for every ten
   seconds. Without the web app running an empty album is still a fatal
