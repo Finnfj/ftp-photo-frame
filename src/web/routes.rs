@@ -257,17 +257,31 @@ pub fn handle<T: FtpTransport>(
             .map(|(_, value)| value.into_owned())
     };
 
-    match (request.method, url.path()) {
-        (Some(Method::Get), "/") => Response::page(INDEX_HTML),
+    let Some((verb, route)) = route_of(url.path()) else {
+        return Response::error(404, "No such address");
+    };
+    if request.method != Some(verb) {
+        /* A known route reached with the wrong verb, which for the mutating ones is what an <img>
+         * pointed at the delete route would look like */
+        return Response::error(
+            405,
+            match verb {
+                Method::Get => "That address does not accept this kind of request",
+                Method::Post => "That address only accepts POST",
+            },
+        );
+    }
+    match route {
+        Route::Page => Response::page(INDEX_HTML),
 
-        (Some(Method::Get), "/api/status") => {
+        Route::Status => {
             /* Deliberately reads nothing but values already in memory. A status route that had to
              * ask the FTP server anything would be stuck in exactly the situation somebody is
              * loading it to understand. */
             status(state, state.frame.state.snapshot())
         }
 
-        (Some(Method::Get), "/api/frame/photo") => {
+        Route::FramePhoto => {
             /* The copy the frame scaled for its screen, already the right way up: a couple of
              * hundred kilobytes read from the card, where the original might be on a server that
              * is away */
@@ -283,7 +297,7 @@ pub fn handle<T: FtpTransport>(
             }
         }
 
-        (Some(Method::Post), "/api/frame/display-mode") => guarded(request, || {
+        Route::DisplayMode => guarded(request, || {
             let mode = parameter("mode").unwrap_or_default();
             command(
                 state,
@@ -294,7 +308,7 @@ pub fn handle<T: FtpTransport>(
             )
         }),
 
-        (Some(Method::Post), "/api/frame/paused") => guarded(request, || {
+        Route::Paused => guarded(request, || {
             command(
                 state,
                 match parameter("paused").as_deref() {
@@ -306,11 +320,9 @@ pub fn handle<T: FtpTransport>(
             )
         }),
 
-        (Some(Method::Post), "/api/frame/next-photo") => {
-            guarded(request, || command(state, Ok(()), |()| Command::NextPhoto))
-        }
+        Route::NextPhoto => guarded(request, || command(state, Ok(()), |()| Command::NextPhoto)),
 
-        (Some(Method::Post), "/api/frame/setting") => guarded(request, || {
+        Route::Setting => guarded(request, || {
             command(
                 state,
                 setting(
@@ -322,48 +334,94 @@ pub fn handle<T: FtpTransport>(
             )
         }),
 
-        (method, path) if ALBUM_ROUTES.contains(&path) => match &state.files {
-            Some(files) => album(state, files, request, method, &url, body),
+        Route::Album(route) => match &state.files {
+            Some(files) => album(state, files, request, route, &url, body),
             None => Response::error(
                 501,
                 "Only an FTP album can be browsed or changed from the web app",
             ),
         },
-
-        /* A known route reached with the wrong verb, which for the mutating ones is what an <img>
-         * pointed at the delete route would look like */
-        (_, "/" | "/api/status" | "/api/frame/photo") => {
-            Response::error(405, "That address does not accept this kind of request")
-        }
-        (
-            _,
-            "/api/frame/display-mode"
-            | "/api/frame/paused"
-            | "/api/frame/next-photo"
-            | "/api/frame/setting",
-        ) => Response::error(405, "That address only accepts POST"),
-        _ => Response::error(404, "No such address"),
     }
 }
 
-/// The routes that work on the album itself, which only an FTP album has
-const ALBUM_ROUTES: [&str; 8] = [
-    "/api/list",
-    "/api/thumbnail",
-    "/api/photo",
-    "/api/upload",
-    "/api/delete",
-    "/api/mkdir",
-    "/api/rmdir",
-    "/api/edit",
+/// What an address is for
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Route {
+    Page,
+    Status,
+    FramePhoto,
+    DisplayMode,
+    Paused,
+    NextPhoto,
+    Setting,
+    /// The routes that work on the album itself, which only an FTP album has
+    Album(AlbumRoute),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AlbumRoute {
+    List,
+    Thumbnail,
+    Photo,
+    Upload,
+    Delete,
+    Edit,
+    MakeDirectory,
+    RemoveDirectory,
+}
+
+/// Every address the web app answers, with the one verb each answers to. The only list of them.
+const ROUTES: [(&str, Method, Route); 15] = [
+    ("/", Method::Get, Route::Page),
+    ("/api/status", Method::Get, Route::Status),
+    ("/api/frame/photo", Method::Get, Route::FramePhoto),
+    ("/api/frame/display-mode", Method::Post, Route::DisplayMode),
+    ("/api/frame/paused", Method::Post, Route::Paused),
+    ("/api/frame/next-photo", Method::Post, Route::NextPhoto),
+    ("/api/frame/setting", Method::Post, Route::Setting),
+    ("/api/list", Method::Get, Route::Album(AlbumRoute::List)),
+    (
+        "/api/thumbnail",
+        Method::Get,
+        Route::Album(AlbumRoute::Thumbnail),
+    ),
+    ("/api/photo", Method::Get, Route::Album(AlbumRoute::Photo)),
+    (
+        "/api/upload",
+        Method::Post,
+        Route::Album(AlbumRoute::Upload),
+    ),
+    (
+        "/api/delete",
+        Method::Post,
+        Route::Album(AlbumRoute::Delete),
+    ),
+    ("/api/edit", Method::Post, Route::Album(AlbumRoute::Edit)),
+    (
+        "/api/mkdir",
+        Method::Post,
+        Route::Album(AlbumRoute::MakeDirectory),
+    ),
+    (
+        "/api/rmdir",
+        Method::Post,
+        Route::Album(AlbumRoute::RemoveDirectory),
+    ),
 ];
 
-/// Answers a request to one of the [ALBUM_ROUTES]
+fn route_of(path: &str) -> Option<(Method, Route)> {
+    ROUTES
+        .iter()
+        .find(|(known, _, _)| *known == path)
+        .map(|&(_, verb, route)| (verb, route))
+}
+
+/// Answers a request to one of the album's routes, with the verb already checked
 fn album<T: FtpTransport>(
     state: &AppState<T>,
     files: &FtpFiles<T>,
     request: &Request,
-    method: Option<Method>,
+    route: AlbumRoute,
     url: &Url,
     body: &mut dyn Read,
 ) -> Response {
@@ -372,8 +430,8 @@ fn album<T: FtpTransport>(
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.into_owned())
     };
-    match (method, url.path()) {
-        (Some(Method::Get), "/api/list") => match files.list(&raw(url, "path")) {
+    match route {
+        AlbumRoute::List => match files.list(&raw(url, "path")) {
             Ok(listing) => Response::json(
                 200,
                 &json!({
@@ -396,7 +454,7 @@ fn album<T: FtpTransport>(
             Err(error) => failed(error),
         },
 
-        (Some(Method::Get), "/api/thumbnail") => {
+        AlbumRoute::Thumbnail => {
             let path = raw(url, "path");
             /* Kept apart by the modified time the listing gave, which an edit changes */
             let modified = parameter("modified").filter(|modified| !modified.is_empty());
@@ -435,7 +493,7 @@ fn album<T: FtpTransport>(
             }
         }
 
-        (Some(Method::Get), "/api/photo") => {
+        AlbumRoute::Photo => {
             let path = raw(url, "path");
             match files.read(&path) {
                 Ok(bytes) => Response::photo(bytes.to_vec(), content_type_of(&bytes)),
@@ -443,7 +501,7 @@ fn album<T: FtpTransport>(
             }
         }
 
-        (Some(Method::Post), "/api/upload") => guarded(request, || {
+        AlbumRoute::Upload => guarded(request, || {
             let Some(announced_length) = request.announced_length else {
                 /* Without it a transfer that stops early is indistinguishable from one that
                  * finished, and a truncated photo would reach the album */
@@ -455,7 +513,7 @@ fn album<T: FtpTransport>(
             }
         }),
 
-        (Some(Method::Post), "/api/delete") => guarded(request, || {
+        AlbumRoute::Delete => guarded(request, || {
             let path = raw(url, "path");
             match files.delete_photo(&path) {
                 Ok(()) => {
@@ -466,7 +524,7 @@ fn album<T: FtpTransport>(
             }
         }),
 
-        (Some(Method::Post), "/api/edit") => guarded(request, || {
+        AlbumRoute::Edit => guarded(request, || {
             let edit = match edit_of(parameter("turns").as_deref(), parameter("crop").as_deref()) {
                 Ok(edit) => edit,
                 Err(message) => return Response::error(400, &message),
@@ -500,14 +558,14 @@ fn album<T: FtpTransport>(
             }
         }),
 
-        (Some(Method::Post), "/api/mkdir") => guarded(request, || {
+        AlbumRoute::MakeDirectory => guarded(request, || {
             match files.create_directory(&raw(url, "path"), &raw(url, "name")) {
                 Ok(name) => Response::json(201, &json!({ "name": name })),
                 Err(error) => failed(error),
             }
         }),
 
-        (Some(Method::Post), "/api/rmdir") => guarded(request, || {
+        AlbumRoute::RemoveDirectory => guarded(request, || {
             let path = raw(url, "path");
             match files.delete_directory(&path) {
                 Ok(()) => {
@@ -519,11 +577,6 @@ fn album<T: FtpTransport>(
                 Err(error) => failed(error),
             }
         }),
-
-        (_, "/api/list" | "/api/thumbnail" | "/api/photo") => {
-            Response::error(405, "That address does not accept this kind of request")
-        }
-        _ => Response::error(405, "That address only accepts POST"),
     }
 }
 
@@ -658,12 +711,11 @@ fn status_json<T>(state: &AppState<T>, frame: &FrameSnapshot) -> serde_json::Val
 /// The edit the page asked for: `turns` quarter turns clockwise, negative ones to the left, and a
 /// `crop` of `x,y,width,height` in the photo as it is shown once turned
 fn edit_of(turns: Option<&str>, crop: Option<&str>) -> Result<Edit, String> {
-    let quarter_turns = match turns.filter(|turns| !turns.is_empty()) {
+    let turns = match turns.filter(|turns| !turns.is_empty()) {
         None => 0,
         Some(turns) => turns
             .parse::<i64>()
-            .map_err(|_| "Turns is a whole number of quarter turns".to_string())?
-            .rem_euclid(4) as u8,
+            .map_err(|_| "Turns is a whole number of quarter turns".to_string())?,
     };
     let crop = match crop.filter(|crop| !crop.is_empty()) {
         None => None,
@@ -685,13 +737,7 @@ fn edit_of(turns: Option<&str>, crop: Option<&str>) -> Result<Edit, String> {
             })
         }
     };
-    if quarter_turns == 0 && crop.is_none() {
-        return Err("There is nothing to change".to_string());
-    }
-    Ok(Edit {
-        quarter_turns,
-        crop,
-    })
+    Edit::new(turns, crop).map_err(|refused| refused.to_string())
 }
 
 /// Which of the two formats a photo is in, told from its bytes. Its name can say otherwise: the

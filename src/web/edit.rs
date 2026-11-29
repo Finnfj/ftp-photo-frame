@@ -14,11 +14,26 @@ use crate::img;
 
 /// What the editor asks for. The crop is in the coordinates of the photo as it is shown after the
 /// turns: upright, the way its orientation says, then turned.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Edit {
-    /// Clockwise; a turn to the left is three of them
-    pub quarter_turns: u8,
-    pub crop: Option<Crop>,
+    /// Clockwise, from 0 to 3; a turn to the left is three of them
+    quarter_turns: u8,
+    crop: Option<Crop>,
+}
+
+impl Edit {
+    /// `turns` quarter turns clockwise, negative ones to the left, and a `crop`. Refused when it
+    /// would change nothing, which is the one place that is checked.
+    pub fn new(turns: i64, crop: Option<Crop>) -> Result<Self> {
+        let quarter_turns = turns.rem_euclid(4) as u8;
+        if quarter_turns == 0 && crop.is_none() {
+            bail!(refused("There is nothing to change"));
+        }
+        Ok(Self {
+            quarter_turns,
+            crop,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,10 +62,7 @@ fn refused(message: &str) -> anyhow::Error {
 
 /// The photo with the edit applied
 pub fn apply(photo: &[u8], edit: &Edit) -> Result<Vec<u8>> {
-    let quarter_turns = edit.quarter_turns % 4;
-    if quarter_turns == 0 && edit.crop.is_none() {
-        bail!(refused("There is nothing to change"));
-    }
+    let quarter_turns = edit.quarter_turns;
     match (image::guess_format(photo).ok(), edit.crop) {
         (Some(ImageFormat::Jpeg), None) => jpeg::turned(photo, quarter_turns),
         (Some(ImageFormat::Jpeg), Some(crop)) => jpeg::cropped(photo, quarter_turns, crop),
@@ -508,10 +520,7 @@ mod tests {
     };
 
     fn turned(quarter_turns: u8) -> Edit {
-        Edit {
-            quarter_turns,
-            crop: None,
-        }
+        Edit::new(quarter_turns.into(), None).unwrap()
     }
 
     /// Everything from the start of the scan on: the compressed pixels. Found by walking the
@@ -603,15 +612,13 @@ mod tests {
     }
 
     fn cropped(quarter_turns: u8, (x, y, width, height): (u32, u32, u32, u32)) -> Edit {
-        Edit {
-            quarter_turns,
-            crop: Some(Crop {
-                x,
-                y,
-                width,
-                height,
-            }),
-        }
+        let crop = Crop {
+            x,
+            y,
+            width,
+            height,
+        };
+        Edit::new(quarter_turns.into(), Some(crop)).unwrap()
     }
 
     /// Shown upright the photo is 32x64 with the red quarter top right. The rectangle takes the
@@ -738,9 +745,18 @@ mod tests {
 
     #[test]
     fn an_edit_that_changes_nothing_is_refused() {
-        let result = apply(&oriented::jpeg(None), &turned(4));
+        for turns in [0, 4, -4] {
+            assert!(
+                Edit::new(turns, None).is_err_and(|error| error.is::<EditRefused>()),
+                "{turns} turns"
+            );
+        }
+    }
 
-        assert!(result.is_err_and(|error| error.is::<EditRefused>()));
+    #[test]
+    fn a_turn_to_the_left_is_three_to_the_right() {
+        assert_eq!(Edit::new(-1, None).unwrap(), turned(3));
+        assert_eq!(Edit::new(5, None).unwrap(), turned(1));
     }
 
     /* A photo the way a camera writes one */
