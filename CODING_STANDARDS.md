@@ -23,9 +23,12 @@ instead; rustfmt and clippy already run there and in CI.
 ## Photos
 
 - **Anything that shows a photo honours its orientation** (the EXIF Orientation tag), and turns it
-  exactly once. Pixels decoded for display go through `img::load_from_memory`, the one place
-  orientation is applied (from #7 on); a copy
-  made from already-turned pixels carries no orientation tag, or it is turned twice. Why:
+  exactly once. Pixels decoded for display go through `img::load_from_memory`, the one place a
+  photo's orientation is applied to its own pixels (from #7 on); a copy made from already-turned
+  pixels carries no orientation tag, or it is turned twice. The one other place is the preview a
+  camera embeds in a photo, which carries no tag of its own and is turned by the photo's in
+  `web::thumbnails::upright_preview`. Orientation is `image::metadata::Orientation` throughout,
+  applied with `DynamicImage::apply_orientation`, never a hand-written table. Why:
   [ADR 0004](docs/adr/0004-edit-photos-in-place.md) rotates photos by changing only the tag, so a
   path that ignores it shows an edited photo the wrong way up.
 

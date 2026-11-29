@@ -16,7 +16,7 @@ use std::{
 
 use anyhow::Result;
 use bytes::Bytes;
-use image::codecs::jpeg::JpegEncoder;
+use image::{codecs::jpeg::JpegEncoder, metadata::Orientation};
 
 use crate::img::{self, DynamicImage, Framed};
 
@@ -457,8 +457,12 @@ fn render_embedded(photo: &[u8]) -> Option<Vec<u8>> {
 /// sensor's pixels like the photo does, and no tag of its own, so the photo's tag is what turns
 /// it.
 fn upright_preview(exif: &exif::Exif) -> Option<DynamicImage> {
-    /* Turned after scaling down, so that the rotation works on the smaller image */
-    usable_preview(exif).map(|preview| orient(fit(preview), orientation(exif)))
+    usable_preview(exif).map(|preview| {
+        /* Turned after scaling down, so that the rotation works on the smaller image */
+        let mut preview = fit(preview);
+        preview.apply_orientation(orientation(exif));
+        preview
+    })
 }
 
 /// The embedded preview, decoded, if there is one and it is not too small to be worth using
@@ -501,24 +505,16 @@ fn integer(field: &exif::Field) -> Option<usize> {
 /// How the photo has to be turned to be the right way up. Decoding the photo applies this by
 /// itself, but an embedded preview is decoded from bytes that do not carry it, and a grid of forty
 /// tiles is where a photo lying on its side is impossible to miss.
-fn orientation(exif: &exif::Exif) -> u16 {
+///
+/// The same [Orientation] that [img::load_from_memory] applies, so that a preview and the photo
+/// are turned alike. A value that is not an orientation says nothing, and leaves the preview as it
+/// is.
+fn orientation(exif: &exif::Exif) -> Orientation {
     exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
         .and_then(|field| field.value.get_uint(0))
-        .unwrap_or(1) as u16
-}
-
-fn orient(image: DynamicImage, orientation: u16) -> DynamicImage {
-    match orientation {
-        2 => image.fliph(),
-        3 => image.rotate180(),
-        4 => image.flipv(),
-        5 => image.rotate90().fliph(),
-        6 => image.rotate90(),
-        7 => image.rotate270().fliph(),
-        8 => image.rotate270(),
-        /* 1, and anything a file claims that is not one of these */
-        _ => image,
-    }
+        .and_then(|value| u8::try_from(value).ok())
+        .and_then(Orientation::from_exif)
+        .unwrap_or(Orientation::NoTransforms)
 }
 
 /// Scales a photo down to [THUMBNAIL_SIZE], keeping its proportions. Never scales up: an embedded
@@ -592,25 +588,6 @@ mod tests {
         assert_eq!((fitted.width(), fitted.height()), (64, 48));
     }
 
-    #[test]
-    fn orient_turns_a_photo_that_was_taken_sideways() {
-        let landscape = DynamicImage::new_rgb8(40, 20);
-
-        /* 6 means the camera was rotated 90 degrees clockwise */
-        let upright = orient(landscape, 6);
-
-        assert_eq!((upright.width(), upright.height()), (20, 40));
-    }
-
-    #[test]
-    fn orient_leaves_a_photo_alone_when_the_file_says_nothing_usable() {
-        for orientation in [1, 0, 9, 42] {
-            let image = orient(DynamicImage::new_rgb8(40, 20), orientation);
-
-            assert_eq!((image.width(), image.height()), (40, 20));
-        }
-    }
-
     /* Orientation */
 
     use crate::test_helpers::oriented::{self, Corner};
@@ -668,8 +645,14 @@ mod tests {
     /// A JPEG carrying an embedded preview, built rather than stored: all that matters is that a
     /// preview is present and large enough, and making one keeps a binary fixture out of the repo.
     fn jpeg_with_embedded_preview() -> Vec<u8> {
+        jpeg_with_a_preview_of((MIN_EMBEDDED_SIZE, MIN_EMBEDDED_SIZE), None)
+    }
+
+    /// Like [jpeg_with_embedded_preview], with a preview `width` x `height` and the photo tagged
+    /// with `orientation` when there is one
+    fn jpeg_with_a_preview_of((width, height): (u32, u32), orientation: Option<u16>) -> Vec<u8> {
         let preview = {
-            let image = DynamicImage::new_rgb8(MIN_EMBEDDED_SIZE, MIN_EMBEDDED_SIZE);
+            let image = DynamicImage::new_rgb8(width, height);
             let mut bytes = vec![];
             JpegEncoder::new_with_quality(&mut bytes, 80)
                 .encode_image(&image.to_rgb8())
@@ -677,12 +660,20 @@ mod tests {
             bytes
         };
 
-        /* A TIFF structure holding an empty IFD0 and an IFD1 whose two tags say where the preview
-         * is. Offsets are counted from the start of this structure. */
+        /* A TIFF structure holding an IFD0 with the orientation, if any, and an IFD1 whose two
+         * tags say where the preview is. Offsets are counted from the start of this structure. */
         let mut tiff = b"II\x2a\x00".to_vec();
         tiff.extend_from_slice(&8u32.to_le_bytes());
-        let ifd1_offset: u32 = 8 + 2 + 4;
-        tiff.extend_from_slice(&0u16.to_le_bytes());
+        let ifd0_entries = u16::from(orientation.is_some());
+        let ifd1_offset: u32 = 8 + 2 + u32::from(ifd0_entries) * 12 + 4;
+        tiff.extend_from_slice(&ifd0_entries.to_le_bytes());
+        if let Some(orientation) = orientation {
+            tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+            tiff.extend_from_slice(&3u16.to_le_bytes()); /* SHORT */
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+            tiff.extend_from_slice(&orientation.to_le_bytes());
+            tiff.extend_from_slice(&[0, 0]);
+        }
         tiff.extend_from_slice(&ifd1_offset.to_le_bytes());
 
         let entries: u16 = 2;
@@ -724,6 +715,20 @@ mod tests {
             "the preview is right there in the bytes given"
         );
         assert!(img::load_from_memory(&thumbnail.unwrap()).is_ok());
+    }
+
+    /// The embedded preview holds the sensor's pixels like the photo does, and no tag of its own,
+    /// so the photo's tag is what turns it
+    #[test]
+    fn an_embedded_preview_is_turned_the_way_up_the_photo_s_orientation_says() {
+        let wide = (MIN_EMBEDDED_SIZE * 2, MIN_EMBEDDED_SIZE);
+
+        let sideways = decoded(&render_embedded(&jpeg_with_a_preview_of(wide, Some(6))).unwrap());
+        /* 9 is not an orientation, and says nothing */
+        let unusable = decoded(&render_embedded(&jpeg_with_a_preview_of(wide, Some(9))).unwrap());
+
+        assert!(sideways.height() > sideways.width(), "6 stands it up");
+        assert!(unusable.width() > unusable.height(), "left as it is");
     }
 
     #[test]
