@@ -859,17 +859,26 @@
     onShow[name]();
   }
 
+  /* Arrow keys move along a row of options, as they do in any tab list or radio group. `steps`
+   * says which keys move which way, and `choose` is handed the option moved to. */
+  function moveWithArrows(options, steps, choose) {
+    for (const option of options) {
+      option.addEventListener('keydown', (event) => {
+        const step = steps[event.key];
+        if (!step) return;
+        event.preventDefault();
+        const next = options[(options.indexOf(option) + step + options.length) % options.length];
+        next.focus();
+        choose(next);
+      });
+    }
+  }
+
   for (const tab of el.tabs) {
     tab.onclick = () => showTab(tab.getAttribute('aria-controls'));
-    /* Arrow keys move between tabs, as they do in any other tab list */
-    tab.onkeydown = (event) => {
-      const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
-      if (!step) return;
-      const index = (el.tabs.indexOf(tab) + step + el.tabs.length) % el.tabs.length;
-      el.tabs[index].focus();
-      showTab(el.tabs[index].getAttribute('aria-controls'));
-    };
   }
+  moveWithArrows(el.tabs, { ArrowRight: 1, ArrowLeft: -1 },
+    (tab) => showTab(tab.getAttribute('aria-controls')));
 
   /* Frame */
 
@@ -877,17 +886,20 @@
    * photo over a slow link legitimately takes seconds; minutes means something is wrong. */
   const STUCK_SECONDS = 120;
 
+  /* A span of time the way a glance wants it: seconds, then minutes, then hours and minutes */
+  function describeDuration(seconds) {
+    if (seconds < 60) return `${seconds}s`;
+    if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
+    return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
+  }
+
   function describeAge(seconds) {
     if (seconds === null || seconds === undefined) return 'never';
-    if (seconds < 60) return `${seconds}s ago`;
-    if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
-    return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m ago`;
+    return `${describeDuration(seconds)} ago`;
   }
 
   function describeFor(seconds) {
-    if (seconds < 60) return `for ${seconds}s`;
-    if (seconds < 3600) return `for ${Math.floor(seconds / 60)}m`;
-    return `for ${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
+    return `for ${describeDuration(seconds)}`;
   }
 
   /* The things somebody looking at the frame from across the room wants to know, in the words of
@@ -958,7 +970,7 @@
       rows.push(['mirror size', describeBytes(status.mirror.bytes), false]);
       rows.push(['last sync', describeAge(status.mirror.last_sync_seconds_ago), false]);
     }
-    rows.push(['uptime', describeFor(status.uptime_seconds).replace('for ', ''), false]);
+    rows.push(['uptime', describeDuration(status.uptime_seconds), false]);
     rows.push(['version', status.version, false]);
 
     el.statusList.replaceChildren();
@@ -1110,17 +1122,9 @@
       if (button.getAttribute('aria-checked') === 'true') return;
       command('/api/frame/display-mode', { mode: button.dataset.mode }, button);
     };
-    /* Arrow keys move the choice, as in any other radio group */
-    button.onkeydown = (event) => {
-      const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
-      if (!step) return;
-      event.preventDefault();
-      const index = (el.displayModes.indexOf(button) + step + el.displayModes.length)
-        % el.displayModes.length;
-      el.displayModes[index].focus();
-      el.displayModes[index].click();
-    };
   }
+  moveWithArrows(el.displayModes, { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 },
+    (button) => button.click());
 
   /* Cheap enough to poll: the route reads values already in memory and touches no FTP. The server
    * answers one request at a time, so this rather than a connection held open; and only while the
