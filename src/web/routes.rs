@@ -18,7 +18,7 @@ use subtle::ConstantTimeEq;
 
 use crate::{
     api_client::ftp_client,
-    diagnostics::{Diagnostics, Snapshot},
+    diagnostics::Diagnostics,
     frame_state::{Command, Control, DisplayMode, Setting, Snapshot as FrameSnapshot},
     ftp::FtpTransport,
     http::Url,
@@ -576,29 +576,18 @@ fn setting(
 }
 
 fn status<T>(state: &AppState<T>, frame: FrameSnapshot) -> Response {
-    Response::json(
-        200,
-        &status_json(
-            &state.diagnostics.snapshot(),
-            &frame,
-            state.frame.has_motion_sensor,
-            state.files.is_some(),
-            state.config.screen,
-        ),
-    )
+    Response::json(200, &status_json(state, &frame))
 }
 
-/// The status as the page and a soak test both read it.
+/// The status as the page and a soak test both read it, with the frame as `frame` says, which is
+/// the frame as it was asked to be when answering a command.
 ///
 /// Ages rather than timestamps: the question being asked is always "has this been stuck", and an
 /// age answers it without anyone doing arithmetic against a clock that may not even agree.
-fn status_json(
-    snapshot: &Snapshot,
-    frame: &FrameSnapshot,
-    has_motion_sensor: bool,
-    album_can_be_changed: bool,
-    (screen_width, screen_height): (u32, u32),
-) -> serde_json::Value {
+fn status_json<T>(state: &AppState<T>, frame: &FrameSnapshot) -> serde_json::Value {
+    let snapshot = state.diagnostics.snapshot();
+    let has_motion_sensor = state.frame.has_motion_sensor;
+    let (screen_width, screen_height) = state.config.screen;
     let last_photo_shown_ago = snapshot.last_photo_shown.as_ref().map(|event| event.ago);
     json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -660,7 +649,7 @@ fn status_json(
             "name": photo.key.rsplit('/').next().unwrap_or(&photo.key),
             "path": photo.key,
         })),
-        "album_can_be_changed": album_can_be_changed,
+        "album_can_be_changed": state.files.is_some(),
         /* The shape a photo has to be to fill the screen, which the editor offers to crop to */
         "screen": { "width": screen_width, "height": screen_height },
     })
